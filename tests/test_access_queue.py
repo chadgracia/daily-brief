@@ -99,7 +99,7 @@ class AccessQueue(unittest.TestCase):
                   "Sue Self", "Self-Confirmed Accredited", "2030-03-17",
                   "https://app.pipelinecrm.com/people/302", "not in CRM yet"):
             self.assertIn(s, html)
-        self.assertEqual(html.count('method="post"'), 5)          # 2 + 2 + Decline only for new@z.com
+        self.assertEqual(html.count('method="post"'), 8)          # (2 + 2 + Decline only for new@z.com) + Snooze each
         self.assertEqual(html.count(">Approve<"), 2)
         self.assertNotIn("<a href=\"?view=access-queue", html)     # never GET links
         self.assertIn('action="?view=access-queue&amp;key=test-brief-key"', html)

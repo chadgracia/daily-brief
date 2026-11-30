@@ -7043,7 +7043,7 @@ def _daq_person_cleared(pid, people):
     return bool(levels & DAQ_IL_CLEARED) and not (levels & DAQ_IL_NOT_CLEARED)
 
 
-def _daq_drop_items(s3, emails):
+def _daq_drop_items(s3, emails, why="already cleared"):
     """Silently remove queue items (no email, no Pipeline write, not 'declined')."""
     try:
         q = _daq_read(s3, DAQ_QUEUE_KEY)
@@ -7052,7 +7052,7 @@ def _daq_drop_items(s3, emails):
             qi.pop(e, None)
         _daq_write(s3, DAQ_QUEUE_KEY, dict(q, items=qi,
                                            declined=q.get("declined") if isinstance(q.get("declined"), dict) else {}))
-        print(f"access-queue: removed {len(emails)} item(s) already cleared")
+        print(f"access-queue: removed {len(emails)} item(s) {why}")
     except Exception as e:
         print(f"access-queue: cleared-item removal failed ({type(e).__name__})")
 _DAQ_LINKEDIN_OK = re.compile(r"^https://www\.linkedin\.com/[A-Za-z0-9\-._~%/]*$")
@@ -7472,6 +7472,47 @@ def _render_auto_approved(auto):
             f'<table style="{TABLE_STYLE}"><colgroup>{cols}</colgroup><tr>{head}</tr>{"".join(rows)}</table></div>')
 
 
+DAQ_SNOOZE_DAYS = 30
+DAQ_JUNK_DAYS = 14
+
+
+def _daq_ts(value):
+    """Epoch seconds for an ISO time (naive = UTC), else None."""
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _daq_snooze_state(it, now):
+    """'snoozed' (hidden), 'back' (was snoozed, now awake: expired or asked again) or ''."""
+    if not isinstance(it, dict) or not it.get("snoozed_until"):
+        return ""
+    until, at = _daq_ts(it.get("snoozed_until")), _daq_ts(it.get("snoozed_at"))
+    last = _daq_ts(it.get("last_at"))
+    asked_again = last is not None and at is not None and last > at
+    if until is not None and until > now and not asked_again:
+        return "snoozed"
+    return "back"
+
+
+def _daq_junk(email, it, people, now):
+    """No Pipeline person, no real name, first request more than DAQ_JUNK_DAYS old."""
+    it = it if isinstance(it, dict) else {}
+    pid, name, _co, _lvl = _daq_resolve(email, it, people)
+    if pid:
+        return False
+    form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
+                                     str(it.get("last_name") or "").strip()) if x)
+    if _daq_real_name(name) or _daq_real_name(form_name):
+        return False
+    first = _daq_ts(it.get("first_at") or it.get("last_at"))
+    return first is not None and now - first > DAQ_JUNK_DAYS * 86400
+
+
 def _render_access_queue_pending(s3, now, jwt):
     """'Deal access queue (N)' (pending items only); '' when empty or unreadable."""
     try:
@@ -7497,6 +7538,14 @@ def _render_access_queue_pending(s3, now, jwt):
         items = {e: it for e, it in items.items() if e not in cleared}
         if not items:
             return ""
+    # Auto-cleanup: not in the CRM, no real name, older than 14 days. Skipped when the
+    # people index is unreadable (every item would look "not in the CRM").
+    junk = [e for e, it in items.items() if people and _daq_junk(e, it, people, now)]
+    if junk:
+        _daq_drop_items(s3, junk, "auto-cleaned (no CRM record, no name, over 14 days)")
+        items = {e: it for e, it in items.items() if e not in junk}
+        if not items:
+            return ""
     key = os.environ.get("BRIEF_PAGE_KEY", "")
     action = escape("?view=access-queue&key=" + quote(key, safe=""), quote=True)
     small = "font-size:12px;color:#6b7280;"
@@ -7512,11 +7561,26 @@ def _render_access_queue_pending(s3, now, jwt):
     def line(html, style=small):
         return f'<div style="{style}">{html}</div>' if html else ""
 
-    rows = []
+    rows, snoozed_rows = [], []
     for email in sorted(items, key=lambda e: str((items[e] or {}).get("last_at") or ""), reverse=True):
         it = items[email] if isinstance(items[email], dict) else {}
         pid, name, company, level = _daq_resolve(email, it, people)
         broker = _daq_is_broker(pid, people)
+        snooze = _daq_snooze_state(it, now)
+        if snooze == "snoozed":
+            form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
+                                             str(it.get("last_name") or "").strip()) if x)
+            sname = escape(_daq_real_name(name) or form_name or "(no name)")
+            if pid:
+                sname = (f'<a href="https://app.pipelinecrm.com/people/{escape(pid)}" target="_blank" '
+                         f'rel="noopener" style="{LINK_STYLE_500}">{sname}</a>')
+            wakes = escape(str(it.get("snoozed_until") or "")[:10])
+            snoozed_rows.append(
+                f'<tr><td style="{cell}">{sname}</td><td style="{cell}">{escape(email)}</td>'
+                f'<td style="{cell} white-space:nowrap;">Wakes {wakes}</td>'
+                f'<td style="{TD_STYLE} white-space:nowrap;">{btn(email, "wake", "Wake now", "#6b7280")}'
+                f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
+            continue
         when = str(it.get("last_at") or it.get("first_at") or "")[:10]
         form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
                                          str(it.get("last_name") or "").strip()) if x)
@@ -7537,7 +7601,8 @@ def _render_access_queue_pending(s3, now, jwt):
         src = str(it.get("from") or "")
         from_html = (f'<a href="{escape(DAQ_SITE + src, quote=True)}" target="_blank" rel="noopener" '
                      f'style="{LINK_STYLE_500}">From {escape(src)}</a>') if src.startswith("/") else ""
-        requested = line(escape(when), "white-space:nowrap;") + line(from_html)
+        requested = (line(escape(when), "white-space:nowrap;")
+                     + line("Back from snooze" if snooze == "back" else "") + line(from_html))
         if broker:
             subj, body = _daq_invite_text(_daq_invite_first(pid, it, people))
             bell = (f'<button type="button" class="daq-bell" title="Invite to the Partner Desk" '
@@ -7548,7 +7613,8 @@ def _render_access_queue_pending(s3, now, jwt):
             buttons = bell + btn(email, "remove", "Remove", "#6b7280")
         else:
             buttons = ((btn(email, "approve", "Approve", "#15803d") if pid else "")
-                       + btn(email, "decline", "Decline", "#b91c1c"))
+                       + btn(email, "decline", "Decline", "#b91c1c")
+                       + btn(email, "snooze", "Snooze 30d", "#6b7280"))
         rows.append(
             f'<tr><td style="{cell}">{person}</td><td style="{cell}">{status}</td>'
             f'<td style="{cell}">{details}</td><td style="{cell}">{requested}</td>'
@@ -7556,14 +7622,20 @@ def _render_access_queue_pending(s3, now, jwt):
     head = "".join(f'<th style="text-align:left;padding:6px 8px;font-size:12px;color:#6b7280">{h}</th>'
                    for h in ("Person", "Status", "Details", "Requested", ""))
     cols = "".join(f'<col style="width:{w}">' for w in ("31%", "19%", "18%", "14%", "18%"))
+    snoozed_html = ""
+    if snoozed_rows:
+        snoozed_html = (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
+                        f'color:#6b7280">Snoozed ({len(snoozed_rows)})</summary>'
+                        f'<table style="{TABLE_STYLE}">{"".join(snoozed_rows)}</table></details>')
     return (f'<div id="access-queue" data-owner="chad" style="border:1px solid #e5e7eb;border-radius:8px;'
             f'padding:16px 18px;margin:0 0 16px 0;background:#ffffff">'
             f'<h2 style="{H2_STYLE}">Deal access queue ({len(rows)})</h2>'
             '<p style="margin:0 0 8px;font-size:13px;color:#6b7280">Approve sets Investor Level to '
             'Substantive, unlocks deal terms within a minute and emails the person a link back to the deal. '
-            'Decline sets Hold and sends nothing.</p>'
+            'Decline sets Hold and sends nothing. Snooze hides the request for 30 days and sends nothing; '
+            'it comes back sooner if they ask again.</p>'
             f'<table style="{TABLE_STYLE}"><colgroup>{cols}</colgroup><tr>{head}</tr>{"".join(rows)}</table>'
-            + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows) else "") + '</div>')
+            + snoozed_html + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows) else "") + '</div>')
 
 
 # In-page pop-up for the Partner Desk invitation (never alert/confirm/prompt).
@@ -7776,7 +7848,7 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
     email = (f.get("email") or "").strip().lower()
     if act == "auto_approve":
         return _daq_auto_approve(f, s3, jwt, time.time() if now is None else now, ses)
-    if act not in ("approve", "decline", "remove", "invite") or not email:
+    if act not in ("approve", "decline", "remove", "invite", "snooze", "wake") or not email:
         return _daq_page("Nothing changed: unknown request.")
     now = time.time() if now is None else now
     iso = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
@@ -7806,6 +7878,26 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
                                                "Cache-Control": "no-store"}, "body": ""}
     if email not in items:
         return _daq_page("Nothing changed: that entry is no longer in the queue.")
+    if act in ("snooze", "wake"):
+        # Queue-only: no Pipeline write, no email, never 'declined'.
+        it = dict(items[email]) if isinstance(items[email], dict) else {"email": email}
+        if act == "snooze":
+            it["snoozed_until"] = datetime.fromtimestamp(now + DAQ_SNOOZE_DAYS * 86400,
+                                                         timezone.utc).isoformat(timespec="seconds")
+            it["snoozed_at"] = iso
+        else:
+            it.pop("snoozed_until", None)
+            it.pop("snoozed_at", None)
+        items[email] = it
+        try:
+            _daq_write(s3, DAQ_QUEUE_KEY, dict(queue, items=items))
+        except Exception as e:
+            print(f"access-queue: {act} S3 write failed ({type(e).__name__})")
+            return _daq_page("Nothing changed: the queue could not be saved.")
+        print(f"access-queue: {act} one entry")
+        key = os.environ.get("BRIEF_PAGE_KEY", "")
+        return {"statusCode": 303, "headers": {"Location": "?key=" + quote(key, safe="") + "#access-queue",
+                                               "Cache-Control": "no-store"}, "body": ""}
     item = dict(items[email])
     people = _daq_people(s3)
     pid, _name, _co, _lvl = _daq_resolve(email, item, people)
