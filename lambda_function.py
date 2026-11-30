@@ -2120,9 +2120,192 @@ def _build_priority_leads_no_email(people, deals):
     return out
 
 
-def _build_leads_to_revive(people, companies, priority_pids=None):
+# ── Leads to Revive ranking ─────────────────────────────────────────────────
+# Rank each bouncing/missing-email contact by what they actually did with
+# Chad, not just that they sit in the CRM:
+#   A Traded  — on a won deal (buyer or seller)
+#   B Engaged — on any deal that never closed, or IQF/CEF on file
+#   C Vetted  — Whitelist tag, or staff at a firm that traded through others
+#   D Cold    — never vetted, no deals on the person or their firm
+# deals.json holds live-stage deals only; closed deals come from the
+# closed-deals archive syndicate-dash maintains in the same bucket.
+CLOSED_DEALS_KEY = "syndicate-dash/deals-closed.json"
+WON_STAGE_IDS = {111802, 2379321}
+OPT_SEC_PRIORITY_LOW = 6919454       # Low - Small and/or Unlikely to Transact
+OPT_SEC_PRIORITY_NONE = 6926715      # None - No cash, shares or interest
+LEAD_PERSONAL_TRANSACTOR = {6484810, 6484811}            # Natural Person, Family Office
+LEAD_FIRM_TRANSACTOR = {6484808, 6484812, 7037492, 6484815}  # VC/PE, Institution, Hedge Fund, Corporation
+LEAD_TIER_LABELS = {"A": "A · Traded", "B": "B · Engaged", "C": "C · Vetted", "D": "D · Cold"}
+LEAD_ACTION_FOLLOW = "Follow person"
+LEAD_ACTION_REPLACE = "Replace at firm"
+
+
+def _load_closed_deals(s3):
+    """Closed (Won/Lost/Obsolete…) deals, or None when the archive can't be
+    read — the ranking then falls back to live deals only."""
+    try:
+        doc = _fetch_json(s3, CLOSED_DEALS_KEY)
+    except Exception:
+        return None
+    deals = doc.get("deals") if isinstance(doc, dict) else None
+    return deals if isinstance(deals, list) else None
+
+
+def _lead_deal_person_ids(d):
+    pids = set()
+    pc = d.get("primary_contact") or {}
+    if isinstance(pc, dict):
+        pid = _normalize_id(pc.get("id"))
+        if pid is not None:
+            pids.add(pid)
+    pcid = _normalize_id(d.get("primary_contact_id"))
+    if pcid is not None:
+        pids.add(pcid)
+    people_list = d.get("people") or []
+    if isinstance(people_list, list):
+        for p in people_list:
+            pid = _normalize_id(p.get("id")) if isinstance(p, dict) else _normalize_id(p)
+            if pid is not None:
+                pids.add(pid)
+    flat = d.get("person_ids") or []
+    if isinstance(flat, list):
+        for raw in flat:
+            pid = _normalize_id(raw)
+            if pid is not None:
+                pids.add(pid)
+    return pids
+
+
+def _lead_deal_size(d):
+    """Purchase size: Max, else Min. Never the native deal value (that is
+    the commission)."""
+    return _cf_number(d, CF_TICKET_MAX) or _cf_number(d, CF_TICKET_MIN) or 0.0
+
+
+def _lead_deal_year(d):
+    for key in ("closed_time", "updated_at", "created_at"):
+        m = re.match(r"\s*(\d{4})", str(d.get(key) or ""))
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _lead_deal_company(d):
+    co = d.get("company")
+    name = (co.get("name") or "").strip() if isinstance(co, dict) else ""
+    return name or (d.get("company_name") or "").strip()
+
+
+def _fmt_lead_money(v):
+    if not v:
+        return ""
+    if v >= 1e9:
+        return f"${v / 1e9:.1f}B"
+    if v >= 1e6:
+        return f"${v / 1e6:.1f}M".replace(".0M", "M")
+    return f"${v / 1e3:.0f}K"
+
+
+def _lead_deal_history(deals, closed_deals):
+    """{person_id: {won, won_size, deals, year, companies}} over live + closed deals."""
+    hist = {}
+    seen = set()
+    for d in list(deals or []) + list(closed_deals or []):
+        if not isinstance(d, dict):
+            continue
+        did = d.get("id")
+        if did is not None:
+            if did in seen:
+                continue
+            seen.add(did)
+        is_won = _stage_id(d) in WON_STAGE_IDS
+        size = _lead_deal_size(d) if is_won else 0.0
+        year = _lead_deal_year(d)
+        cname = _lead_deal_company(d)
+        for pid in _lead_deal_person_ids(d):
+            h = hist.setdefault(pid, {"won": 0, "won_size": 0.0, "deals": 0,
+                                      "year": 0, "companies": []})
+            h["deals"] += 1
+            if is_won:
+                h["won"] += 1
+                h["won_size"] += size
+            if year > h["year"]:
+                h["year"] = year
+            if cname and cname not in h["companies"]:
+                h["companies"].append(cname)
+    return hist
+
+
+def _lead_rank(p, hist, firm_won, firm_won_others):
+    """(tier, why, action) for one person."""
+    npid = _normalize_id(p.get("id"))
+    h = hist.get(npid) or {}
+    ttypes = _cf_option_ids(p, CF_TRANSACTOR_TYPE)
+    sec = _cf_option_id(p, CF_SEC_PRIORITY)
+    decision_maker = sec == OPT_SEC_PRIORITY_HIGH
+    personal = bool(ttypes & LEAD_PERSONAL_TRANSACTOR)
+    firm_type = bool(ttypes & LEAD_FIRM_TRANSACTOR)
+    whitelisted = _has_tag(p, TAG_WHITELIST_CONTACT_ESTABLISHED)
+    low = sec in (OPT_SEC_PRIORITY_LOW, OPT_SEC_PRIORITY_NONE)
+    year = f" · {h['year']}" if h.get("year") else ""
+    cos = ", ".join((h.get("companies") or [])[:2])
+
+    if h.get("won"):
+        money = _fmt_lead_money(h.get("won_size"))
+        why = f"{h['won']} won" + (f" · {money}" if money else "") + year
+        if cos:
+            why += f" · {cos}"
+        tier = "A"
+    elif h.get("deals"):
+        why = f"{h['deals']} deal{'s' if h['deals'] != 1 else ''}, none closed" + year
+        if cos:
+            why += f" · {cos}"
+        tier = "B"
+    elif (_cf_option_id(p, CF_IQF) == OPT_IQF_YES
+          or _cf_option_id(p, CF_CEF) == OPT_CEF_YES):
+        forms = [n for n, ok in (
+            ("IQF", _cf_option_id(p, CF_IQF) == OPT_IQF_YES),
+            ("CEF", _cf_option_id(p, CF_CEF) == OPT_CEF_YES)) if ok]
+        why = " + ".join(forms) + " on file, no deals"
+        tier = "B"
+    elif firm_won_others:
+        why = f"Firm traded ({firm_won_others} won via colleagues) — contact was staff"
+        tier = "C"
+    elif whitelisted and not low:
+        why = "Vetted contact, no deals"
+        tier = "C"
+    else:
+        why = "Low priority, no deals" if (whitelisted and low) else "Never vetted, no deals"
+        tier = "D"
+
+    if tier == "D":
+        action = ""
+    elif personal or decision_maker:
+        action = LEAD_ACTION_FOLLOW
+    elif firm_won_others or (firm_type and firm_won):
+        action = LEAD_ACTION_REPLACE
+    else:
+        action = LEAD_ACTION_FOLLOW
+    return tier, why, action
+
+
+def _build_leads_to_revive(people, companies, priority_pids=None,
+                           deals=None, closed_deals=None):
     priority_pids = priority_pids or set()
     co_by_id = {c.get("id"): c for c in companies if c.get("id") is not None}
+    hist = _lead_deal_history(deals, closed_deals)
+
+    # Won deals per firm (people sharing a company_id), so staff at a firm
+    # that traded through someone else are told apart from cold contacts.
+    firm_won = {}
+    for p in people:
+        cid = p.get("company_id")
+        if cid is None:
+            continue
+        won = (hist.get(_normalize_id(p.get("id"))) or {}).get("won", 0)
+        if won:
+            firm_won[cid] = firm_won.get(cid, 0) + won
+
     rows_by_pid = {}
     for p in people:
         pid = p.get("id")
@@ -2152,6 +2335,11 @@ def _build_leads_to_revive(people, companies, priority_pids=None):
         co_name = co.get("name") or ""
         co_website = co.get("website") or ""
 
+        h = hist.get(npid) or {}
+        own_won = h.get("won", 0)
+        firm_total = firm_won.get(p.get("company_id"), 0)
+        tier, why, action = _lead_rank(p, hist, firm_total, firm_total - own_won)
+
         rows_by_pid[pid] = {
             "reason": reason,
             "name": _person_full_name(p),
@@ -2159,10 +2347,22 @@ def _build_leads_to_revive(people, companies, priority_pids=None):
             "linked_in_url": p.get("linked_in_url") or "",
             "company_name": co_name,
             "company_website": co_website,
+            "tier": tier,
+            "why": why,
+            "action": action,
+            "_sort": (
+                tier,
+                -(h.get("won_size") or 0.0),
+                -own_won,
+                -(h.get("deals") or 0),
+                -(h.get("year") or 0),
+                -INVESTOR_LEVEL_RANK.get(_cf_option_id(p, CF_INVESTOR_LEVEL), 0),
+                _person_full_name(p).lower(),
+            ),
         }
 
     rows = list(rows_by_pid.values())
-    rows.sort(key=lambda r: (r["reason"], r["name"].lower()))
+    rows.sort(key=lambda r: r["_sort"])
     return rows
 
 
@@ -2832,7 +3032,8 @@ def _render_html(crossed, tight, to_close, to_invoice, leads,
                  newsletter_recipient_count, leads_to_revive_count, date_str,
                  companies_by_id, priority_leads, to_post,
                  spv_managers_to_warm, top_buyers_to_warm,
-                 popular_spv_managers, priority_names, interactive=False):
+                 popular_spv_managers, priority_names, interactive=False,
+                 leads_history_ok=True):
     pu_pending, pu_awaiting = _build_crm_updates(interactive)
     chad_count = (
         len(to_invoice) + len(to_close) + len(crossed) + len(tight)
@@ -3570,19 +3771,34 @@ def _render_html(crossed, tight, to_close, to_invoice, leads,
         out.append(_muted_p("(No leads to revive — clean book!)",
                             interactive=interactive))
     else:
-        out.append(_open_table(interactive=interactive))
-        out.append(_header_row([
-            "Reason", "Name", "Pipeline", "LinkedIn", "Company",
-        ], with_checkbox=interactive, interactive=interactive))
+        tier_counts = {}
         for r in leads:
+            tier_counts[r.get("tier", "D")] = tier_counts.get(r.get("tier", "D"), 0) + 1
+        out.append(_muted_p(
+            "Ranked by history — "
+            + " · ".join(
+                f"{LEAD_TIER_LABELS[t]}: {tier_counts.get(t, 0)}"
+                for t in ("A", "B", "C", "D")
+            )
+            + " (Cold is collapsed below)",
+            interactive=interactive,
+        ))
+        if not leads_history_ok:
+            out.append(_muted_p(
+                "Closed-deal history could not be read — ranking uses live deals only.",
+                interactive=interactive,
+            ))
+
+        def _lead_row_html(r):
             person_href = PIPELINE_PERSON_URL.format(
                 escape(str(r["person_id"]), quote=True)
             )
             if interactive:
-                pipeline_cell = f'<a href="{person_href}">open</a>'
+                name_cell = f'<a href="{person_href}">{escape(r["name"])}</a>'
             else:
-                pipeline_cell = (
-                    f'<a href="{person_href}" style="{LINK_STYLE_500}">open</a>'
+                name_cell = (
+                    f'<a href="{person_href}" style="{LINK_STYLE_500}">'
+                    f'{escape(r["name"])}</a>'
                 )
             if r["linked_in_url"]:
                 li_href = escape(r["linked_in_url"], quote=True)
@@ -3608,17 +3824,50 @@ def _render_html(crossed, tight, to_close, to_invoice, leads,
             else:
                 co_cell = ""
             pid = r["person_id"]
-            out.append(
+            return (
                 _row_open("Fmain", pid, interactive)
                 + _email_update_td("Fmain", pid, interactive)
+                + _td(escape(LEAD_TIER_LABELS.get(r.get("tier"), "")),
+                      " white-space:nowrap;", interactive=interactive)
+                + _td(name_cell, interactive=interactive)
+                + _td(escape(r.get("why", "")), interactive=interactive)
+                + _td(escape(r.get("action", "")), interactive=interactive)
                 + _td(escape(r["reason"]), interactive=interactive)
-                + _td(escape(r["name"]), interactive=interactive)
-                + _td(pipeline_cell, interactive=interactive)
                 + _td(li_cell, interactive=interactive)
                 + _td(co_cell, interactive=interactive)
                 + "</tr>"
             )
-        out.append("</table>")
+
+        lead_headers = ["Tier", "Name", "Why", "Action", "Email", "LinkedIn", "Company"]
+        ranked = [r for r in leads if r.get("tier") != "D"]
+        cold = [r for r in leads if r.get("tier") == "D"]
+        if ranked:
+            out.append(_open_table(interactive=interactive))
+            out.append(_header_row(lead_headers, with_checkbox=interactive,
+                                   interactive=interactive))
+            for r in ranked:
+                out.append(_lead_row_html(r))
+            out.append("</table>")
+        else:
+            out.append(_muted_p("(No traded, engaged or vetted leads to revive.)",
+                                interactive=interactive))
+        if cold and interactive:
+            out.append(
+                '<details style="margin-top:16px;"><summary style="cursor:pointer;'
+                ' color:#6b7280;">'
+                f'Cold — never vetted, no deals ({len(cold)})</summary>'
+            )
+            out.append(_open_table(interactive=interactive))
+            out.append(_header_row(lead_headers, with_checkbox=interactive,
+                                   interactive=interactive))
+            for r in cold:
+                out.append(_lead_row_html(r))
+            out.append("</table></details>")
+        elif cold:
+            out.append(_muted_p(
+                f"Cold — never vetted, no deals: {len(cold)} (shown on the online brief only)",
+                interactive=interactive,
+            ))
     out.append(_section_close())
 
     out.append("</div>")  # close data-owner="kate"
@@ -3675,7 +3924,9 @@ def _build_brief_html(interactive):
     to_post = _build_to_post(deals)
     priority_leads = _build_priority_leads_no_email(people, deals)
     priority_pids = {r["person_id"] for r in priority_leads}
-    leads = _build_leads_to_revive(people, companies, priority_pids)
+    closed_deals = _load_closed_deals(s3)
+    leads = _build_leads_to_revive(people, companies, priority_pids,
+                                   deals=deals, closed_deals=closed_deals)
     leads_to_revive_count = len(leads)
     newsletter_recipient_count = _count_newsletter_recipients(people)
     spv_managers_to_warm = _build_spv_managers_to_warm(people)
@@ -3690,6 +3941,7 @@ def _build_brief_html(interactive):
         spv_managers_to_warm, top_buyers_to_warm, popular_spv_managers,
         priority_names,
         interactive=interactive,
+        leads_history_ok=closed_deals is not None,
     )
 
     counts = {
