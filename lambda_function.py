@@ -5346,6 +5346,19 @@ MAILER_COMPOSER_SCRIPT = """
       tst.disabled = false;
     }).catch(function () { tst.textContent = 'Failed — try again'; tst.disabled = false; });
   });
+  function bulkPrecheck(payload, done) {
+    var fallback = 'Could not check for recent duplicates.';
+    fetch(window.location.href, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.ok) { done(fallback); return; }
+      var n = function (x) { return Number(x || 0).toLocaleString('en-US'); };
+      done(n(j.total) + ' on the list. ' + n(j.skipped_recent) + ' received this subject in the last ' + (j.days || 3) + ' days and will be skipped. '
+        + n(j.will_send) + ' will be emailed now.');
+    }).catch(function () { done(fallback); });
+  }
   var snd = document.getElementById('send-all');
   if (snd) snd.addEventListener('click', function () {
     var subj = (document.getElementById('send-subject').value || '').trim();
@@ -5354,8 +5367,10 @@ MAILER_COMPOSER_SCRIPT = """
     if (!subj) { alert('Enter a subject line first.'); return; }
     var lim = (document.getElementById('send-limit').value || '').trim();
     if (lim && !/^[0-9]+$/.test(lim)) { alert('Limit must be a whole number, or blank for all.'); return; }
-    var ok = prompt('This emails ' + (lim ? 'the FIRST ' + lim + ' people of ' : '') + (sid ? 'saved search ' + sid : 'the entire Weekly Mailer Leads list') + '.\\nType SEND to confirm.');
-    if (ok !== 'SEND') return;
+    snd.disabled = true; snd.textContent = 'Checking…';
+    bulkPrecheck({action: 'mailer_send_precheck', subject: subj, search_id: sid, limit: lim}, function (line) {
+    var ok = prompt('This emails ' + (lim ? 'the FIRST ' + lim + ' people of ' : '') + (sid ? 'saved search ' + sid : 'the entire Weekly Mailer Leads list') + '.\\n' + line + '\\nType SEND to confirm.');
+    if (ok !== 'SEND') { snd.textContent = 'Cancelled: type SEND in capitals to send'; snd.disabled = false; return; }
     snd.disabled = true; snd.textContent = 'Sending… (takes a few minutes)';
     fetch(window.location.href, {
       method: 'POST',
@@ -5369,6 +5384,7 @@ MAILER_COMPOSER_SCRIPT = """
       snd.disabled = false;
     }).catch(function () {
       snd.textContent = 'Connection lost — the send may still be running. Check your send report email before doing anything.';
+    });
     });
   });
   var clr = document.getElementById('clear-sel');
@@ -5742,6 +5758,117 @@ def _send_progress_key(kind, subject):
     return "mailer-send-" + h + ".json"
 
 
+SEND_DEDUPE_DAYS = 3  # a recipient is skipped only if sent this kind+subject within this many days
+SKIPPED_RECENT_LABEL = "Skipped (received this subject in last " + str(SEND_DEDUPE_DAYS) + " days)"
+
+
+def _prune_sent_at(sent_at, now):
+    """Keep only {email: iso} entries sent within SEND_DEDUPE_DAYS of now (unparseable = dropped)."""
+    cutoff = now - timedelta(days=SEND_DEDUPE_DAYS)
+    out = {}
+    for e, iso in (sent_at or {}).items():
+        try:
+            ts = datetime.fromisoformat(str(iso))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        if ts > cutoff:
+            out[str(e).strip().lower()] = ts.astimezone(timezone.utc).isoformat()
+    return out
+
+
+def _load_recent_sent(s3, progress_key):
+    """{lowercased email: UTC ISO} of addresses sent this kind+subject in the last SEND_DEDUPE_DAYS.
+    Old-format files (only a "sent" list) count every address as sent at the object's LastModified
+    (now if S3 gives none). Missing/unreadable file = {} (as before)."""
+    now = datetime.now(timezone.utc)
+    try:
+        obj = s3.get_object(Bucket=S3_BUCKET, Key=progress_key)
+        doc = json.loads(obj["Body"].read())
+    except Exception:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    sent_at = doc.get("sent_at")
+    if not isinstance(sent_at, dict):
+        lm = obj.get("LastModified")
+        if isinstance(lm, datetime):
+            stamp = (lm if lm.tzinfo else lm.replace(tzinfo=timezone.utc)).isoformat()
+        else:
+            stamp = now.isoformat()
+        sent_at = {str(e): stamp for e in (doc.get("sent") or [])}
+    return _prune_sent_at(sent_at, now)
+
+
+def _save_recent_sent(s3, progress_key, sent_at):
+    """Write the pruned map plus the legacy "sent" list. Raises on S3 error (callers log it)."""
+    kept = _prune_sent_at(sent_at, datetime.now(timezone.utc))
+    s3.put_object(Bucket=S3_BUCKET, Key=progress_key,
+                  Body=json.dumps({"sent_at": kept, "sent": sorted(kept)}).encode("utf-8"),
+                  ContentType="application/json")
+
+
+def _bulk_recipients(search_id, referral_emails, lim_raw="", log_blocked=False):
+    """The bulk-send recipient pipeline shared by the sends and their prechecks:
+    fetch -> split blocked -> drop Referral – Client -> limit."""
+    rows, missing = _fetch_mailer_rows(search_id)
+    all_rows = list(rows)
+    rows, blocked_rows = _split_blocked(rows)
+    if log_blocked:
+        for r in blocked_rows:
+            print(f"mailer blocked: {r[1]}")
+    excluded_rows = [r for r in rows if r[1].strip().lower() in referral_emails]
+    rows = [r for r in rows if r[1].strip().lower() not in referral_emails]
+    limited_rows = []
+    lim_raw = str(lim_raw or "").strip()
+    if lim_raw.isdigit() and int(lim_raw) > 0:
+        limited_rows = rows[int(lim_raw):]
+        rows = rows[:int(lim_raw)]
+    return {"all_rows": all_rows, "rows": rows, "missing": missing, "blocked_rows": blocked_rows,
+            "excluded_rows": excluded_rows, "limited_rows": limited_rows}
+
+
+def _bulk_skip_reason(row, recent):
+    """CSV status for a row the send will skip, or None if it will be emailed."""
+    if row[1].lower() in recent:
+        return "skipped_already_sent"
+    if _normalize_id(row[2]) is None:
+        return "skipped_no_person_id"
+    return None
+
+
+def _bulk_precheck(body, kind, use_limit):
+    """Read-only preview of a bulk send: same recipient pipeline and dedupe as the send.
+    No send lock, no SES send, no S3 or Pipeline write."""
+    subject = str(body.get("subject") or "").strip()
+    if not subject:
+        return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "error": "subject required"})}
+    sid_raw = str(body.get("search_id") or "").strip()
+    search_id = int(sid_raw) if sid_raw.isdigit() else MAILER_SEARCH_ID
+    try:
+        s3 = boto3.client("s3", region_name=S3_REGION)
+        referral_emails = _pd_referral_client_emails(s3)
+        r = _bulk_recipients(search_id, referral_emails, body.get("limit") if use_limit else "")
+        recent = _load_recent_sent(s3, _send_progress_key(kind, subject))
+    except Exception as e:
+        print(f"{kind} send precheck failed: {type(e).__name__}")
+        return {"statusCode": 500, "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "error": "precheck failed"})}
+    will_send = skipped_recent = 0
+    for row in r["rows"]:
+        why = _bulk_skip_reason(row, recent)
+        if why is None:
+            will_send += 1
+        elif why == "skipped_already_sent":
+            skipped_recent += 1
+    return {"statusCode": 200, "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"ok": True, "total": len(r["all_rows"]), "will_send": will_send,
+                                "skipped_recent": skipped_recent, "days": SEND_DEDUPE_DAYS, "blocked": len(r["blocked_rows"]),
+                                "excluded": len(r["excluded_rows"])})}
+
+
 def _lock_ts(iso):
     try:
         return datetime.fromisoformat(iso).timestamp()
@@ -5923,33 +6050,20 @@ def _handle_news_send(body):
         return lock_resp
     lock_released = None
     try:
-        rows, missing = _fetch_mailer_rows(search_id)
-        all_rows = list(rows)
-        rows, blocked_rows = _split_blocked(rows)
-        blocked = len(blocked_rows)
-        for r in blocked_rows:
-            print(f"mailer blocked: {r[1]}")
-        n_before = len(rows)
-        excluded_rows = [r for r in rows if r[1].strip().lower() in referral_emails]
-        rows = [r for r in rows if r[1].strip().lower() not in referral_emails]
-        excluded = n_before - len(rows)
+        rcp = _bulk_recipients(search_id, referral_emails, log_blocked=True)
+        rows, missing, all_rows = rcp["rows"], rcp["missing"], rcp["all_rows"]
+        blocked_rows, excluded_rows = rcp["blocked_rows"], rcp["excluded_rows"]
+        blocked, excluded = len(blocked_rows), len(excluded_rows)
         progress_key = _send_progress_key("news", subject)
-        already = set()
-        try:
-            obj = s3.get_object(Bucket=S3_BUCKET, Key=progress_key)
-            already = set(json.loads(obj["Body"].read()).get("sent", []))
-        except Exception:
-            pass
+        already = _load_recent_sent(s3, progress_key)
         ses = boto3.client("ses", region_name=SES_REGION)
-        sent, failed, skipped = 0, 0, 0
+        sent, failed, skipped_recent, skipped_no_pid = 0, 0, 0, 0
         new_times = {}
         outcome = {}
 
         def _flush():
             try:
-                s3.put_object(Bucket=S3_BUCKET, Key=progress_key,
-                              Body=json.dumps({"sent": sorted(already)}).encode("utf-8"),
-                              ContentType="application/json")
+                _save_recent_sent(s3, progress_key, already)
             except Exception as e:
                 print(f"news send progress write failed: {e}")
             _merge_send_times(s3, new_times)
@@ -5959,15 +6073,15 @@ def _handle_news_send(body):
         for row in rows:
             first, email, pid = row[:3]
             key = email.lower()
-            if key in already:
-                skipped += 1
-                outcome[key] = ("skipped_already_sent", "")
+            why = _bulk_skip_reason(row, already)
+            if why:
+                if why == "skipped_already_sent":
+                    skipped_recent += 1
+                else:
+                    skipped_no_pid += 1
+                outcome[key] = (why, "")
                 continue
             npid = _normalize_id(pid)
-            if npid is None:
-                skipped += 1
-                outcome[key] = ("skipped_no_person_id", "")
-                continue
             try:
                 html = _render_news_email(first, npid, content)
                 ses.send_email(
@@ -5977,7 +6091,7 @@ def _handle_news_send(body):
                     Message={"Subject": {"Data": subject, "Charset": "UTF-8"},
                              "Body": {"Html": {"Data": html, "Charset": "UTF-8"}}},
                 )
-                already.add(key)
+                already[key] = datetime.now(timezone.utc).isoformat()
                 new_times[str(npid)] = datetime.now(timezone.utc).timestamp()
                 sent += 1
                 outcome[key] = ("sent", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
@@ -5992,7 +6106,7 @@ def _handle_news_send(body):
         if sent > 0:
             archive_err = _send_bulk_archive(
                 ses, "News mailer", subject,
-                [("Sent", sent), ("Failed", failed), ("Blocked", blocked),
+                [("Sent", sent), ("Failed", failed), (SKIPPED_RECENT_LABEL, skipped_recent), ("Blocked", blocked),
                  ("Excluded (Referral – Client)", excluded), ("Saved search", search_id), ("Dedupe file", progress_key),
                  ("Limit", "none")],
                 lambda: _render_news_email("Chad", MAILER_PREVIEW_PID, content),
@@ -6002,7 +6116,8 @@ def _handle_news_send(body):
                   + "News mailer send complete.\n\nSubject: " + subject
                   + "\nSaved search: " + str(search_id)
                   + "\nSent: " + str(sent)
-                  + "\nSkipped (already sent today / no person id): " + str(skipped)
+                  + "\n" + SKIPPED_RECENT_LABEL + ": " + str(skipped_recent)
+                  + "\nSkipped (no person id): " + str(skipped_no_pid)
                   + "\nFailed: " + str(failed)
                   + "\nNo email on record: " + str(len(missing))
                   + "\nExcluded (Referral – Client): " + str(excluded)
@@ -6021,7 +6136,9 @@ def _handle_news_send(body):
         except Exception as e:
             print(f"news send report failed: {e}")
         return {"statusCode": 200, "headers": {"Content-Type": "application/json"},
-                "body": json.dumps({"ok": True, "sent": sent, "failed": failed, "skipped": skipped,
+                "body": json.dumps({"ok": True, "sent": sent, "failed": failed,
+                                    "skipped": skipped_recent + skipped_no_pid,
+                                    "skipped_recent": skipped_recent, "skipped_no_person_id": skipped_no_pid,
                                     "excluded_referral_client": excluded, "blocked": blocked})}
     finally:
         if lock_released is None:  # safety net: an exception skipped the normal release
@@ -6051,14 +6168,29 @@ NEWS_COMPOSER_SCRIPT = """
       else { alert(j.error || 'Save failed'); sv.disabled = false; sv.textContent = 'Save & update preview'; }
     }).catch(function () { alert('Save failed'); sv.disabled = false; sv.textContent = 'Save & update preview'; });
   });
+  function bulkPrecheck(payload, done) {
+    var fallback = 'Could not check for recent duplicates.';
+    fetch(window.location.href, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.ok) { done(fallback); return; }
+      var n = function (x) { return Number(x || 0).toLocaleString('en-US'); };
+      done(n(j.total) + ' on the list. ' + n(j.skipped_recent) + ' received this subject in the last ' + (j.days || 3) + ' days and will be skipped. '
+        + n(j.will_send) + ' will be emailed now.');
+    }).catch(function () { done(fallback); });
+  }
   var snd = document.getElementById('news-send');
   if (snd) snd.addEventListener('click', function () {
     var subj = (document.getElementById('news-subject').value || '').trim();
     var sid = (document.getElementById('news-search').value || '').trim();
     if (!subj) { alert('Enter a subject line first.'); return; }
     if (!/^\\d+$/.test(sid)) { alert('Saved search ID must be a number.'); return; }
-    var ok = prompt('This emails every recipient in saved search ' + sid + '.\\nType SEND to confirm.');
-    if (ok !== 'SEND') return;
+    snd.disabled = true; snd.textContent = 'Checking…';
+    bulkPrecheck({action: 'news_send_precheck', subject: subj, search_id: sid}, function (line) {
+    var ok = prompt('This emails every recipient in saved search ' + sid + '.\\n' + line + '\\nType SEND to confirm.');
+    if (ok !== 'SEND') { snd.textContent = 'Cancelled: type SEND in capitals to send'; snd.disabled = false; return; }
     snd.disabled = true; snd.textContent = 'Sending… (takes a few minutes)';
     fetch(window.location.href, {
       method: 'POST',
@@ -6072,6 +6204,7 @@ NEWS_COMPOSER_SCRIPT = """
       snd.disabled = false;
     }).catch(function () {
       snd.textContent = 'Connection lost — the send may still be running. Check your send report email before doing anything.';
+    });
     });
   });
   var tst = document.getElementById('news-test');
@@ -6235,38 +6368,21 @@ def _handle_mailer_send(body):
     try:
         note = str(body.get("note") or "")
         _save_weekly_note(s3, note)
-        rows, missing = _fetch_mailer_rows(search_id)
-        all_rows = list(rows)
-        rows, blocked_rows = _split_blocked(rows)
-        blocked = len(blocked_rows)
-        for r in blocked_rows:
-            print(f"mailer blocked: {r[1]}")
-        n_before = len(rows)
-        excluded_rows = [r for r in rows if r[1].strip().lower() in referral_emails]
-        rows = [r for r in rows if r[1].strip().lower() not in referral_emails]
-        excluded = n_before - len(rows)
         lim_raw = str(body.get("limit") or "").strip()
-        limited_rows = []
-        if lim_raw.isdigit() and int(lim_raw) > 0:
-            limited_rows = rows[int(lim_raw):]
-            rows = rows[:int(lim_raw)]
+        rcp = _bulk_recipients(search_id, referral_emails, lim_raw, log_blocked=True)
+        rows, missing, all_rows = rcp["rows"], rcp["missing"], rcp["all_rows"]
+        blocked_rows, excluded_rows, limited_rows = rcp["blocked_rows"], rcp["excluded_rows"], rcp["limited_rows"]
+        blocked, excluded = len(blocked_rows), len(excluded_rows)
         progress_key = _send_progress_key("weekly", subject)
-        already = set()
-        try:
-            obj = s3.get_object(Bucket=S3_BUCKET, Key=progress_key)
-            already = set(json.loads(obj["Body"].read()).get("sent", []))
-        except Exception:
-            pass
+        already = _load_recent_sent(s3, progress_key)
         ses = boto3.client("ses", region_name=SES_REGION)
-        sent, failed, skipped = 0, 0, 0
+        sent, failed, skipped_recent, skipped_no_pid = 0, 0, 0, 0
         new_times = {}
         outcome = {}
 
         def _flush():
             try:
-                s3.put_object(Bucket=S3_BUCKET, Key=progress_key,
-                              Body=json.dumps({"sent": sorted(already)}).encode("utf-8"),
-                              ContentType="application/json")
+                _save_recent_sent(s3, progress_key, already)
             except Exception as e:
                 print(f"mailer send progress write failed: {e}")
             _merge_send_times(s3, new_times)
@@ -6276,15 +6392,15 @@ def _handle_mailer_send(body):
         for row in rows:
             first, email, pid = row[:3]
             key = email.lower()
-            if key in already:
-                skipped += 1
-                outcome[key] = ("skipped_already_sent", "")
+            why = _bulk_skip_reason(row, already)
+            if why:
+                if why == "skipped_already_sent":
+                    skipped_recent += 1
+                else:
+                    skipped_no_pid += 1
+                outcome[key] = (why, "")
                 continue
             npid = _normalize_id(pid)
-            if npid is None:
-                skipped += 1
-                outcome[key] = ("skipped_no_person_id", "")
-                continue
             try:
                 html = _render_mailer_email(first, npid, sells, buys, counts, True, note)
                 ses.send_email(
@@ -6294,7 +6410,7 @@ def _handle_mailer_send(body):
                     Message={"Subject": {"Data": subject, "Charset": "UTF-8"},
                              "Body": {"Html": {"Data": html, "Charset": "UTF-8"}}},
                 )
-                already.add(key)
+                already[key] = datetime.now(timezone.utc).isoformat()
                 new_times[str(npid)] = datetime.now(timezone.utc).timestamp()
                 sent += 1
                 outcome[key] = ("sent", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
@@ -6309,7 +6425,7 @@ def _handle_mailer_send(body):
         if sent > 0:
             archive_err = _send_bulk_archive(
                 ses, "Weekly newsletter", subject,
-                [("Sent", sent), ("Failed", failed), ("Blocked", blocked),
+                [("Sent", sent), ("Failed", failed), (SKIPPED_RECENT_LABEL, skipped_recent), ("Blocked", blocked),
                  ("Excluded (Referral – Client)", excluded), ("Saved search", search_id), ("Dedupe file", progress_key),
                  ("Limit", lim_raw if lim_raw.isdigit() and int(lim_raw) > 0 else "none")],
                 lambda: _render_mailer_email("Chad", MAILER_PREVIEW_PID, sells, buys, counts, True, note),
@@ -6318,7 +6434,8 @@ def _handle_mailer_send(body):
         report = (("" if lock_released else SEND_LOCK_WARNING + "\n\n")
                   + "Weekly mailer send complete.\n\nSubject: " + subject
                   + "\nSent: " + str(sent)
-                  + "\nSkipped (already sent today / no person id): " + str(skipped)
+                  + "\n" + SKIPPED_RECENT_LABEL + ": " + str(skipped_recent)
+                  + "\nSkipped (no person id): " + str(skipped_no_pid)
                   + "\nFailed: " + str(failed)
                   + "\nNo email on record: " + str(len(missing))
                   + "\nExcluded (Referral – Client): " + str(excluded)
@@ -6337,7 +6454,9 @@ def _handle_mailer_send(body):
         except Exception as e:
             print(f"mailer send report failed: {e}")
         return {"statusCode": 200, "headers": {"Content-Type": "application/json"},
-                "body": json.dumps({"ok": True, "sent": sent, "failed": failed, "skipped": skipped,
+                "body": json.dumps({"ok": True, "sent": sent, "failed": failed,
+                                    "skipped": skipped_recent + skipped_no_pid,
+                                    "skipped_recent": skipped_recent, "skipped_no_person_id": skipped_no_pid,
                                     "excluded_referral_client": excluded, "blocked": blocked})}
     finally:
         if lock_released is None:  # safety net: an exception skipped the normal release
@@ -8252,12 +8371,16 @@ def handle_http_request(event):
             return _handle_mailer_test(body)
         if body.get("action") == "mailer_send":
             return _handle_mailer_send(body)
+        if body.get("action") == "mailer_send_precheck":
+            return _bulk_precheck(body, "weekly", True)
         if body.get("action") == "news_save":
             return _handle_news_save(body)
         if body.get("action") == "news_test":
             return _handle_news_test(body)
         if body.get("action") == "news_send":
             return _handle_news_send(body)
+        if body.get("action") == "news_send_precheck":
+            return _bulk_precheck(body, "news", False)
         if body.get("action") == "mailer_select":
             ids = {str(x) for x in (body.get("deal_ids") or [])
                    if str(x).isdigit() or str(x).startswith("c:")}

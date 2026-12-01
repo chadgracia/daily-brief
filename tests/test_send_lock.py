@@ -223,11 +223,11 @@ class Base:
         self.assertNotIn("WARNING", report["Message"]["Body"]["Text"]["Data"])
         self.assertNotIn("lock not released", report["Message"]["Subject"]["Data"])
 
-    def test_resend_same_subject_later_date_skips(self):
+    def test_resend_same_subject_within_dedupe_window_skips(self):
         s3 = self._s3()
         res, ses = self._run({"subject": "S"}, s3)
         self.assertEqual(len(self.bulk(ses)), 25)
-        later = datetime.now(timezone.utc) + timedelta(days=3)
+        later = datetime.now(timezone.utc) + timedelta(days=lf.SEND_DEDUPE_DAYS) - timedelta(hours=1)
 
         class Later(datetime):
             @classmethod
@@ -237,7 +237,23 @@ class Base:
             res, ses = self._run({"subject": "  s  "}, s3)
         body = json.loads(res["body"])
         self.assertEqual((body["sent"], body["skipped"]), (0, 25))
+        self.assertEqual((body["skipped_recent"], body["skipped_no_person_id"]), (25, 0))
         self.assertEqual(self.bulk(ses), [])
+
+    def test_resend_same_subject_after_dedupe_window_sends(self):
+        s3 = self._s3()
+        self._run({"subject": "S"}, s3)
+        later = datetime.now(timezone.utc) + timedelta(days=lf.SEND_DEDUPE_DAYS, hours=1)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return later if tz else later.replace(tzinfo=None)
+        with mock.patch.object(lf, "datetime", Later):
+            res, ses = self._run({"subject": "S"}, s3)
+        body = json.loads(res["body"])
+        self.assertEqual((body["sent"], body["skipped_recent"]), (25, 0))
+        self.assertEqual(len(self.bulk(ses)), 25)
 
     def test_different_subject_sends(self):
         s3 = self._s3()
@@ -252,7 +268,12 @@ class Base:
         self.assertRegex(key, r"^mailer-send-[0-9a-f]{12}\.json$")
         flushes = [json.loads(p["Body"])["sent"] for p in s3.puts if p["Key"] == key]
         self.assertEqual([len(f) for f in flushes], [10, 20, 25])  # every 10 sends, then the final flush
-        self.assertEqual(set(json.loads(s3.objects[(BUCKET, key)])), {"sent"})
+        doc = json.loads(s3.objects[(BUCKET, key)])
+        self.assertEqual(set(doc), {"sent", "sent_at"})
+        self.assertEqual(doc["sent"], sorted(doc["sent_at"]))
+        text = ses.sent[-1]["Message"]["Body"]["Text"]["Data"]
+        self.assertIn("\nSkipped (received this subject in last 3 days): 0\nSkipped (no person id): 0\n", text)
+        self.assertNotIn("already sent today", text)
         self.assertIn("Dedupe file: " + key + "\n", ses.sent[-1]["Message"]["Body"]["Text"]["Data"])
         self.assertNotEqual(lf._send_progress_key("weekly", "S"), lf._send_progress_key("news", "S"))
 
