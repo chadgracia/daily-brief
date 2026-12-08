@@ -53,13 +53,23 @@ jobs:
           days = defaultdict(lambda: {"all": 0, "human": 0, "hpids": set(), "hdeals": Counter()})
           deal_pids = defaultdict(set)
           pid_days = defaultdict(set)
-          for page in pag.paginate(Bucket=B, Prefix="click-log/"):
-              for o in page.get("Contents", []) or []:
-                  try:
-                      r = json.loads(s3.get_object(Bucket=B, Key=o["Key"])["Body"].read())
-                  except Exception:
+          from concurrent.futures import ThreadPoolExecutor
+          from botocore.config import Config
+          s3p = boto3.client("s3", region_name="us-east-1", config=Config(max_pool_connections=64))
+          keys = [o["Key"] for page in pag.paginate(Bucket=B, Prefix="click-log/")
+                  for o in (page.get("Contents", []) or [])]
+          print(f"\n{len(keys)} click-log objects")
+          def fetch(k):
+              try:
+                  return k, json.loads(s3p.get_object(Bucket=B, Key=k)["Body"].read())
+              except Exception:
+                  return k, None
+          with ThreadPoolExecutor(64) as ex:
+              results = list(ex.map(fetch, keys))
+          for k, r in results:
+                  if not isinstance(r, dict):
                       continue
-                  d = o["Key"].split("/")[1]
+                  d = k.split("/")[1]
                   x = days[d]
                   x["all"] += 1
                   if str(r.get("verdict")) == "human":
