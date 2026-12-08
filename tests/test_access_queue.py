@@ -1000,3 +1000,25 @@ class AskForMoreInfo(unittest.TestCase):
         post(s3, "ask", "hal@z.com", Pipe(), ses=ses)
         self.assertEqual(lf._daq_strip_signoff(body) + "\n\n" + lf.DAQ_SIGNATURE_TEXT,
                          ses.sent[0]["Message"]["Body"]["Text"]["Data"])
+
+
+class SameTabForms(unittest.TestCase):
+    """The brief has <base target="_blank">: queue forms must stay in the same tab and the
+    pop-up's Send must post in the background (no new brief windows)."""
+    def setUp(self):
+        lf._daq_slim_cache.update({"etag": None, "checked_at": 0.0, "by_email": None, "by_id": None})
+        p = mock.patch("builtins.print"); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ, {"BRIEF_PAGE_KEY": KEY}); p.start(); self.addCleanup(p.stop)
+
+    def test_every_queue_form_targets_self(self):
+        html = lf._render_access_queue_section(store(QUEUE), now=NOW, jwt="jwt")
+        self.assertGreater(html.count('<form method="post"'), 0)
+        self.assertEqual(html.count('<form method="post"'), html.count('target="_self"'))
+
+    def test_modal_send_uses_fetch(self):
+        html = lf._render_access_queue_section(store(QUEUE), now=NOW, jwt="jwt")
+        self.assertIn("fetch(f.action", html)
+        self.assertIn("redirect:'manual'", html)
+        self.assertIn('id="daq-invite-status"', html)
+        for bad in ("alert(", "confirm(", "prompt("):
+            self.assertNotIn(bad, html)

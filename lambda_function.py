@@ -7882,7 +7882,7 @@ def _render_auto_approved(auto):
         vouch = (f'<div>{voucher}</div><div style="{small}">{escape(str(it.get("voucher_level") or ""))}</div>'
                  f'<div style="{small}">Domain {escape(str(it.get("domain") or ""))}</div>')
         when = escape(str(it.get("auto_approved_at") or "")[:10])
-        btn = (f'<form method="post" action="{action}" style="display:inline-block;margin:0">'
+        btn = (f'<form method="post" action="{action}" target="_self" style="display:inline-block;margin:0">'
                '<input type="hidden" name="act" value="remove">'
                f'<input type="hidden" name="email" value="{escape(email, quote=True)}">'
                '<button type="submit" style="padding:4px 10px;font-size:13px;border:1px solid #6b7280;'
@@ -7982,7 +7982,7 @@ def _render_access_queue_pending(s3, now, jwt):
     cell = TD_STYLE + " overflow-wrap:anywhere;"
 
     def btn(email, act, label, color):
-        return (f'<form method="post" action="{action}" style="display:inline-block;margin:0 4px 0 0">'
+        return (f'<form method="post" action="{action}" target="_self" style="display:inline-block;margin:0 4px 0 0">'
                 f'<input type="hidden" name="act" value="{act}">'
                 f'<input type="hidden" name="email" value="{escape(email, quote=True)}">'
                 f'<button type="submit" style="padding:4px 10px;font-size:13px;border:1px solid {color};'
@@ -8100,8 +8100,13 @@ def _render_access_queue_pending(s3, now, jwt):
 # Send is a POST behind the page key; Cancel or a click outside closes it.
 DAQ_INVITE_SCRIPT = """<script>(function(){
 var m=document.getElementById('daq-invite-modal');if(!m)return;
-function close(){m.style.display='none';}
+var f=document.getElementById('daq-invite-form'),send=document.getElementById('daq-invite-send'),
+cancel=document.getElementById('daq-invite-cancel'),st=document.getElementById('daq-invite-status'),row=null,busy=false;
+function close(){if(busy)return;m.style.display='none';}
+function reset(){st.style.display='none';st.textContent='';send.style.display='';send.disabled=false;
+send.textContent='Send';cancel.textContent='Cancel';}
 document.querySelectorAll('.daq-bell').forEach(function(b){b.addEventListener('click',function(){
+reset();row=b.closest('tr');
 document.getElementById('daq-invite-to').textContent=b.getAttribute('data-email');
 document.getElementById('daq-invite-subject').textContent=b.getAttribute('data-subject');
 document.getElementById('daq-invite-body').textContent=b.getAttribute('data-body');
@@ -8109,7 +8114,18 @@ document.getElementById('daq-invite-email').value=b.getAttribute('data-email');
 document.getElementById('daq-invite-act').value=b.getAttribute('data-act')||'invite';
 document.getElementById('daq-invite-title').textContent=b.getAttribute('data-title')||'Invite to the Partner Desk';
 m.style.display='flex';});});
-document.getElementById('daq-invite-cancel').addEventListener('click',close);
+function finish(msg){busy=false;var ok=msg===null||(/sent/i.test(msg)&&!/could not be sent|Nothing changed/i.test(msg));
+if(ok&&row){row.style.display='none';}
+if(msg===null){m.style.display='none';return;}
+st.textContent=msg;st.style.display='block';send.style.display='none';cancel.textContent='Close';}
+f.addEventListener('submit',function(e){if(!window.fetch)return;e.preventDefault();if(busy)return;
+busy=true;send.disabled=true;send.textContent='Sending...';
+fetch(f.action,{method:'POST',body:new URLSearchParams(new FormData(f)),redirect:'manual',credentials:'same-origin'})
+.then(function(r){if(r.type==='opaqueredirect'||(r.status>=300&&r.status<400)){finish(null);return;}
+return r.text().then(function(t){var d=new DOMParser().parseFromString(t,'text/html');var p=d.querySelector('p');
+finish(p?p.textContent:'Done.');});})
+.catch(function(){busy=false;finish('Could not reach the server. Nothing was confirmed; reload the brief and check before trying again.');});});
+cancel.addEventListener('click',close);
 m.addEventListener('click',function(e){if(e.target===m)close();});
 document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
 })();</script>"""
@@ -8129,13 +8145,14 @@ def _daq_invite_modal(action):
         'background:#f9fafb;border:1px solid #e5e7eb;border-radius:4px;padding:10px;margin:0 0 6px"></pre>'
         '<div style="font-size:12px;color:#6b7280;margin:0 0 12px">'
         'Your signature and the RMS disclosure are added automatically.</div>'
-        f'<form method="post" action="{action}" style="margin:0;text-align:right">'
+        '<div id="daq-invite-status" style="display:none;font-size:13px;margin:0 0 12px"></div>'
+        f'<form method="post" action="{action}" target="_self" id="daq-invite-form" style="margin:0;text-align:right">'
         '<input type="hidden" name="act" id="daq-invite-act" value="invite">'
         '<input type="hidden" name="email" id="daq-invite-email" value="">'
         '<button type="button" id="daq-invite-cancel" style="padding:6px 14px;font-size:13px;'
         'border:1px solid #6b7280;background:#fff;color:#6b7280;border-radius:4px;cursor:pointer;'
         'margin:0 6px 0 0">Cancel</button>'
-        '<button type="submit" style="padding:6px 14px;font-size:13px;border:1px solid #15803d;'
+        '<button type="submit" id="daq-invite-send" style="padding:6px 14px;font-size:13px;border:1px solid #15803d;'
         'background:#15803d;color:#fff;border-radius:4px;cursor:pointer">Send</button></form></div></div>'
         + DAQ_INVITE_SCRIPT)
 
