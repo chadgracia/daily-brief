@@ -7473,6 +7473,65 @@ def _daq_invite_text(first):
         f"{DAQ_PARTNER_DESK_URL}\n\nIf I can help with anything, just reply to this email.\n\nChad Gracia\n")
 
 
+# "Ask for more info" bell on investor rows: one email asking for LinkedIn / accreditation
+# details or the IQF, Weekly Newsletter set to Confirm when it is blank, then the row is
+# parked under "Asked for more info" until the person asks again (last_at / details_at newer).
+DAQ_ASK_SUBJECT = "Your request for access to deal terms"
+DAQ_ASK_SENT_MSG = "Request for more information sent."
+DAQ_ASK_FAILED_MSG = "The email could not be sent. Nothing changed."
+DAQ_ASK_REFUSED_MSG = "Nothing changed: intermediaries get the Partner Desk invitation instead."
+DAQ_NEWSLETTER_FIELD = "custom_label_3775335"
+DAQ_NEWSLETTER_CONFIRM = 6613673
+
+
+def _daq_ask_text(first):
+    """(subject, body) of the request for more information: the pop-up shows exactly this."""
+    hello = f"Hi {first}," if first else "Hello,"
+    return DAQ_ASK_SUBJECT, (
+        f"{hello}\n\nThank you for requesting access to our deal terms. For compliance, we need to "
+        "know a bit more about you before we can open them up. Could you reply with any one of these:\n\n"
+        "- A link to your LinkedIn profile\n"
+        "- A few lines about your investment background and how you qualify as an accredited investor\n"
+        f"- Or complete the Investor Qualification Form: {IQF_URL_NATURAL}\n\n"
+        f"If you invest through a company or fund, please use this version of the form instead: {IQF_URL_ENTITY}\n\n"
+        "Thanks,\nChad Gracia\n")
+
+
+def _daq_asked_state(it):
+    """True while an 'asked for more info' item is parked: asked_at is set and the person
+    has not asked again or sent details since (last_at / details_at not newer)."""
+    if not isinstance(it, dict) or not it.get("asked_at"):
+        return False
+    at = _daq_ts(it.get("asked_at"))
+    if at is None:
+        return False
+    for k in ("last_at", "details_at"):
+        t = _daq_ts(it.get(k))
+        if t is not None and t > at:
+            return False
+    return True
+
+
+def _daq_newsletter_confirm(pid, jwt):
+    """Weekly Newsletter -> Confirm when the field is blank. Never touches an existing value
+    (Subscribed, Hold, Unsubscribed...). Returns a short result label; never raises."""
+    if not pid:
+        return "no CRM record"
+    try:
+        jwt = jwt or get_jwt()
+        cur = call_pipeline_api("GET", f"/people/{pid}.json", jwt=jwt)
+        if cur.get("status") != 200 or not isinstance(cur.get("data"), dict):
+            return f"read failed ({cur.get('status')})"
+        if _cf_option_ids(cur["data"], DAQ_NEWSLETTER_FIELD):
+            return "left as is"
+        res = call_pipeline_api("PUT", f"/people/{pid}.json",
+                                {"person": {"custom_fields": {DAQ_NEWSLETTER_FIELD: DAQ_NEWSLETTER_CONFIRM}}},
+                                jwt=jwt)
+        return "set to Confirm" if res.get("status") == 200 else f"write failed ({res.get('status')})"
+    except Exception as e:
+        return f"failed ({type(e).__name__})"
+
+
 def _html_paragraphs_to_text(h):
     """Plain text of each <p> in `h` (tags stripped, entities unescaped), one blank line between."""
     paras = (" ".join(unescape(re.sub(r"<[^>]+>", "", b)).split())
@@ -7932,7 +7991,7 @@ def _render_access_queue_pending(s3, now, jwt):
     def line(html, style=small):
         return f'<div style="{style}">{html}</div>' if html else ""
 
-    rows, snoozed_rows = [], []
+    rows, snoozed_rows, asked_rows = [], [], []
     for email in sorted(items, key=lambda e: str((items[e] or {}).get("last_at") or ""), reverse=True):
         it = items[email] if isinstance(items[email], dict) else {}
         pid, name, company, level = _daq_resolve(email, it, people)
@@ -7951,6 +8010,21 @@ def _render_access_queue_pending(s3, now, jwt):
                 f'<td style="{cell} white-space:nowrap;">Wakes {wakes}</td>'
                 f'<td style="{TD_STYLE} white-space:nowrap;">{btn(email, "wake", "Wake now", "#6b7280")}'
                 f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
+            continue
+        if not broker and _daq_asked_state(it):
+            form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
+                                             str(it.get("last_name") or "").strip()) if x)
+            aname = escape(_daq_real_name(name) or form_name or "(no name)")
+            if pid:
+                aname = (f'<a href="https://app.pipelinecrm.com/people/{escape(pid)}" target="_blank" '
+                         f'rel="noopener" style="{LINK_STYLE_500}">{aname}</a>')
+            asked = escape(str(it.get("asked_at") or "")[:10])
+            asked_rows.append(
+                f'<tr><td style="{cell}">{aname}</td><td style="{cell}">{escape(email)}</td>'
+                f'<td style="{cell} white-space:nowrap;">Asked {asked}</td>'
+                f'<td style="{TD_STYLE} white-space:nowrap;">'
+                + (btn(email, "approve", "Approve", "#15803d") if pid else "")
+                + f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
             continue
         when = str(it.get("last_at") or it.get("first_at") or "")[:10]
         form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
@@ -7983,7 +8057,14 @@ def _render_access_queue_pending(s3, now, jwt):
                     'border-radius:4px;cursor:pointer;margin:0 4px 0 0">&#128276;</button>')
             buttons = bell + btn(email, "remove", "Remove", "#6b7280")
         else:
-            buttons = ((btn(email, "approve", "Approve", "#15803d") if pid else "")
+            asubj, abody = _daq_ask_text(_daq_invite_first(pid, it, people))
+            ask_bell = (f'<button type="button" class="daq-bell" data-act="ask" '
+                        f'data-title="Ask for more information" title="Ask for more information" '
+                        f'aria-label="Ask for more information" data-email="{escape(email, quote=True)}" '
+                        f'data-subject="{escape(asubj, quote=True)}" data-body="{escape(abody, quote=True)}" '
+                        'style="padding:4px 8px;font-size:13px;border:1px solid #6b7280;background:#fff;'
+                        'border-radius:4px;cursor:pointer;margin:0 4px 0 0">&#128276;</button>')
+            buttons = (ask_bell + (btn(email, "approve", "Approve", "#15803d") if pid else "")
                        + btn(email, "decline", "Decline", "#b91c1c")
                        + btn(email, "snooze", "Snooze 30d", "#6b7280"))
         rows.append(
@@ -7998,13 +8079,19 @@ def _render_access_queue_pending(s3, now, jwt):
         snoozed_html = (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
                         f'color:#6b7280">Snoozed ({len(snoozed_rows)})</summary>'
                         f'<table style="{TABLE_STYLE}">{"".join(snoozed_rows)}</table></details>')
+    if asked_rows:
+        snoozed_html += (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
+                         f'color:#6b7280">Asked for more info ({len(asked_rows)})</summary>'
+                         f'<table style="{TABLE_STYLE}">{"".join(asked_rows)}</table></details>')
     return (f'<div id="access-queue" data-owner="chad" style="border:1px solid #e5e7eb;border-radius:8px;'
             f'padding:16px 18px;margin:0 0 16px 0;background:#ffffff">'
             f'<h2 style="{H2_STYLE}">Deal access queue ({len(rows)})</h2>'
             '<p style="margin:0 0 8px;font-size:13px;color:#6b7280">Approve sets Investor Level to '
             'Substantive, unlocks deal terms within a minute and emails the person a link back to the deal. '
             'Decline sets Hold and sends nothing. Snooze hides the request for 30 days and sends nothing; '
-            'it comes back sooner if they ask again.</p>'
+            'it comes back sooner if they ask again. The bell emails them for their LinkedIn, accreditation '
+            'details or the IQF, sets Weekly Newsletter to Confirm if blank, and parks them under '
+            '"Asked for more info" until they write back or ask again.</p>'
             f'<table style="{TABLE_STYLE}"><colgroup>{cols}</colgroup><tr>{head}</tr>{"".join(rows)}</table>'
             + snoozed_html + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows) else "") + '</div>')
 
@@ -8019,6 +8106,8 @@ document.getElementById('daq-invite-to').textContent=b.getAttribute('data-email'
 document.getElementById('daq-invite-subject').textContent=b.getAttribute('data-subject');
 document.getElementById('daq-invite-body').textContent=b.getAttribute('data-body');
 document.getElementById('daq-invite-email').value=b.getAttribute('data-email');
+document.getElementById('daq-invite-act').value=b.getAttribute('data-act')||'invite';
+document.getElementById('daq-invite-title').textContent=b.getAttribute('data-title')||'Invite to the Partner Desk';
 m.style.display='flex';});});
 document.getElementById('daq-invite-cancel').addEventListener('click',close);
 m.addEventListener('click',function(e){if(e.target===m)close();});
@@ -8041,7 +8130,7 @@ def _daq_invite_modal(action):
         '<div style="font-size:12px;color:#6b7280;margin:0 0 12px">'
         'Your signature and the RMS disclosure are added automatically.</div>'
         f'<form method="post" action="{action}" style="margin:0;text-align:right">'
-        '<input type="hidden" name="act" value="invite">'
+        '<input type="hidden" name="act" id="daq-invite-act" value="invite">'
         '<input type="hidden" name="email" id="daq-invite-email" value="">'
         '<button type="button" id="daq-invite-cancel" style="padding:6px 14px;font-size:13px;'
         'border:1px solid #6b7280;background:#fff;color:#6b7280;border-radius:4px;cursor:pointer;'
@@ -8096,6 +8185,41 @@ def _daq_invite(s3, ses, email, pid, item, people, iso):
         print(f"access-queue: invitation sent but the queue could not be saved ({type(e).__name__})")
         return _daq_page("Invitation sent, but the queue could not be updated.")
     return _daq_page(DAQ_INVITE_SENT_MSG)
+
+
+def _daq_ask(s3, ses, jwt, email, pid, item, people, iso):
+    """Email one investor row asking for more information, set Weekly Newsletter to Confirm
+    when blank, then park the item (asked_at). No Investor Level change, never 'declined'."""
+    if (isinstance(item, dict) and item.get("accredited") == "intermediary") or _daq_is_broker(pid, people):
+        return _daq_page(DAQ_ASK_REFUSED_MSG)
+    if _daq_asked_state(item):
+        return _daq_page(f"Already asked on {str(item.get('asked_at'))[:10]}.")
+    subject, text = _daq_ask_text(_daq_invite_first(pid, item, people))
+    try:
+        _daq_ses_send(ses, email, subject, text)
+    except Exception as e:
+        print(f"access-queue: ask email failed ({type(e).__name__})")
+        return _daq_page(DAQ_ASK_FAILED_MSG)
+    print("access-queue: ask email sent")
+    newsletter = _daq_newsletter_confirm(pid, jwt)
+    print(f"access-queue: ask newsletter {newsletter}")
+    try:
+        q = _daq_read(s3, DAQ_QUEUE_KEY)
+        qi = q.get("items") if isinstance(q.get("items"), dict) else {}
+        cur = dict(qi.get(email)) if isinstance(qi.get(email), dict) else dict(item or {}, email=email)
+        cur.update(asked_at=iso, asked_newsletter=newsletter)
+        cur.pop("snoozed_until", None)
+        cur.pop("snoozed_at", None)
+        qi[email] = cur
+        _daq_write(s3, DAQ_QUEUE_KEY, dict(q, items=qi))
+    except Exception as e:
+        print(f"access-queue: ask sent but the queue could not be saved ({type(e).__name__})")
+        return _daq_page("Email sent, but the queue could not be updated.")
+    if newsletter not in ("set to Confirm", "left as is"):
+        return _daq_page(f"{DAQ_ASK_SENT_MSG} Weekly Newsletter: {newsletter}.")
+    key = os.environ.get("BRIEF_PAGE_KEY", "")
+    return {"statusCode": 303, "headers": {"Location": "?key=" + quote(key, safe="") + "#access-queue",
+                                           "Cache-Control": "no-store"}, "body": ""}
 
 
 def _daq_put_level(pid, level, jwt):
@@ -8219,7 +8343,7 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
     email = (f.get("email") or "").strip().lower()
     if act == "auto_approve":
         return _daq_auto_approve(f, s3, jwt, time.time() if now is None else now, ses)
-    if act not in ("approve", "decline", "remove", "invite", "snooze", "wake") or not email:
+    if act not in ("approve", "decline", "remove", "invite", "snooze", "wake", "ask") or not email:
         return _daq_page("Nothing changed: unknown request.")
     now = time.time() if now is None else now
     iso = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
@@ -8274,6 +8398,8 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
     pid, _name, _co, _lvl = _daq_resolve(email, item, people)
     if act == "invite":
         return _daq_invite(s3, ses, email, pid, item, people, iso)
+    if act == "ask":
+        return _daq_ask(s3, ses, jwt, email, pid, item, people, iso)
     if act == "decline" and _daq_person_cleared(pid, people):
         _daq_drop_items(s3, [email])
         return _daq_page(DAQ_ALREADY_CLEARED_MSG)

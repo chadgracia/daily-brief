@@ -99,7 +99,7 @@ class AccessQueue(unittest.TestCase):
                   "Sue Self", "Self-Confirmed Accredited", "2030-03-17",
                   "https://app.pipelinecrm.com/people/302", "not in CRM yet"):
             self.assertIn(s, html)
-        self.assertEqual(html.count('method="post"'), 8)          # (2 + 2 + Decline only for new@z.com) + Snooze each
+        self.assertEqual(html.count('method="post"'), 9)          # (2 + 2 + Decline only for new@z.com) + Snooze each + bell pop-up
         self.assertEqual(html.count(">Approve<"), 2)
         self.assertNotIn("<a href=\"?view=access-queue", html)     # never GET links
         self.assertIn('action="?view=access-queue&amp;key=test-brief-key"', html)
@@ -510,7 +510,8 @@ class FiveColumnLayoutAndBrokers(unittest.TestCase):
                   ">From /deal/9</a>", ">Approve<", ">Decline<"):
             self.assertIn(s, tr)
         self.assertIn("overflow-wrap:anywhere", tr)
-        self.assertIn("white-space:nowrap;\"><form", tr)               # Approve + Decline side by side
+        self.assertIn('title="Ask for more information"', tr)          # bell, then Approve + Decline side by side
+        self.assertIn("&#128276;</button><form", tr)
 
     def test_five_columns_no_fields(self):
         html = lf._render_access_queue_section(self.s3({"ghost@z.com": {}}), now=NOW, jwt="jwt")
@@ -518,8 +519,9 @@ class FiveColumnLayoutAndBrokers(unittest.TestCase):
         self.assertEqual(tr.count("<td "), 5)
         self.assertNotIn("—", tr)
         self.assertNotIn("Accredited:", tr)
-        self.assertNotIn("LinkedIn", tr)
-        self.assertNotIn("From ", tr)
+        tr_no_bell = tr.split('<button type="button" class="daq-bell"', 1)[0]
+        self.assertNotIn("LinkedIn", tr_no_bell)
+        self.assertNotIn("From ", tr_no_bell)
         self.assertIn(">Decline<", tr)
         self.assertNotIn(">Approve<", tr)
 
@@ -601,20 +603,23 @@ class PartnerDeskInvite(unittest.TestCase):
         bo, hal = self.row(html, "bo@k.com"), self.row(html, "hal@z.com")
         self.assertIn('title="Invite to the Partner Desk"', bo)
         self.assertLess(bo.index("daq-bell"), bo.index(">Remove<"))
-        self.assertNotIn("daq-bell", hal)
-        self.assertEqual(html.count('class="daq-bell"'), 1)
+        self.assertNotIn('title="Invite to the Partner Desk"', hal)
+        self.assertIn('data-act="ask"', hal)                         # investor rows get the ask bell
+        self.assertNotIn('data-act="ask"', bo)
+        self.assertEqual(html.count('class="daq-bell"'), 2)
         self.assertIn('id="daq-invite-modal"', html)
         for bad in ("alert(", "confirm(", "prompt("):
             self.assertNotIn(bad, html)
         modal = html.split('id="daq-invite-modal"', 1)[1]
         self.assertIn('method="post"', modal)
-        self.assertIn('name="act" value="invite"', modal)
+        self.assertIn('name="act" id="daq-invite-act" value="invite"', modal)
         self.assertIn(">Send<", modal)
         self.assertIn(">Cancel<", modal)
 
-    def test_no_modal_without_intermediaries(self):
+    def test_modal_for_investor_ask_bell(self):
         html = lf._render_access_queue_section(self.s3({"hal@z.com": {"person_id": "302"}}), now=NOW, jwt="jwt")
-        self.assertNotIn("daq-invite-modal", html)
+        self.assertIn("daq-invite-modal", html)
+        self.assertNotIn('title="Invite to the Partner Desk"', html)
 
     def test_preview_equals_sent_text(self):
         s3 = self.s3({"bo@k.com": {"first_name": "Robert"}})
@@ -897,3 +902,101 @@ class AccessEmailSignature(unittest.TestCase):
         h, t = lf._daq_email_parts("Hi <b>&,\nline two\n\nChad Gracia\n")
         self.assertIn("<p style=\"margin:0 0 12px 0;\">Hi &lt;b&gt;&amp;,<br>line two</p>", h)
         self.assertTrue(t.startswith("Hi <b>&,\nline two\n\nChad Gracia\nRegistered"))
+
+
+class Pipe:
+    """Fake Pipeline: GET returns the person with `newsletter`; PUT/POST recorded."""
+    def __init__(self, newsletter=None, put_status=200):
+        self.calls, self.newsletter, self.put_status = [], newsletter, put_status
+
+    def __call__(self, method, endpoint, payload=None, jwt=None, timeout=15):
+        self.calls.append((method, endpoint, payload))
+        if method == "GET":
+            cf = {} if self.newsletter is None else {"custom_label_3775335": self.newsletter}
+            return {"status": 200, "data": {"id": 302, "custom_fields": cf}}
+        return {"status": self.put_status, "data": {}}
+
+
+class AskForMoreInfo(unittest.TestCase):
+    """Bell on investor rows: one email, Weekly Newsletter -> Confirm when blank, row parked."""
+    def setUp(self):
+        lf._daq_slim_cache.update({"etag": None, "checked_at": 0.0, "by_email": None, "by_id": None})
+        lf._daq_live_tried.clear()
+        p = mock.patch("builtins.print"); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ, {"BRIEF_PAGE_KEY": KEY}); p.start(); self.addCleanup(p.stop)
+
+    def q(self, s3):
+        return json.loads(s3.objects[(B, Q)])
+
+    def test_send_sets_confirm_and_parks(self):
+        s3, ses, api = store(QUEUE), SES(), Pipe()
+        r = post(s3, "ask", "hal@z.com", api, ses=ses)
+        self.assertEqual(r["statusCode"], 303)
+        self.assertEqual(len(ses.sent), 1)
+        msg = ses.sent[0]
+        self.assertEqual(msg["Destination"]["ToAddresses"], ["hal@z.com"])
+        self.assertEqual(msg["Subject"]["Data"] if "Subject" in msg else msg["Message"]["Subject"]["Data"],
+                         lf.DAQ_ASK_SUBJECT)
+        text = msg["Message"]["Body"]["Text"]["Data"]
+        for s in ("Hi Hal,", "LinkedIn", "accredited investor", lf.IQF_URL_NATURAL, lf.IQF_URL_ENTITY):
+            self.assertIn(s, text)
+        self.assertIn(("PUT", "/people/302.json",
+                       {"person": {"custom_fields": {"custom_label_3775335": 6613673}}}), api.calls)
+        self.assertFalse(any(c[0] == "PUT" and "custom_label_3923758" in json.dumps(c[2]) for c in api.calls))
+        it = self.q(s3)["items"]["hal@z.com"]
+        self.assertTrue(it["asked_at"].startswith("2030"))
+        self.assertEqual(it["asked_newsletter"], "set to Confirm")
+        self.assertNotIn("hal@z.com", self.q(s3)["declined"])
+        html = lf._render_access_queue_section(s3, now=NOW, jwt="jwt")
+        self.assertIn("Deal access queue (2)", html)
+        self.assertIn("Asked for more info (1)", html)
+
+    def test_existing_newsletter_left_alone(self):
+        for val in (6613674, 6546189, 6582981):
+            s3, api = store(QUEUE), Pipe(newsletter=val)
+            post(s3, "ask", "hal@z.com", api, ses=SES())
+            self.assertFalse(any(c[0] == "PUT" for c in api.calls), val)
+            self.assertEqual(self.q(s3)["items"]["hal@z.com"]["asked_newsletter"], "left as is")
+
+    def test_no_crm_record_still_sends(self):
+        s3, ses, api = store(QUEUE), SES(), Pipe()
+        r = post(s3, "ask", "new@z.com", api, ses=ses)
+        self.assertEqual(len(ses.sent), 1)
+        self.assertEqual(api.calls, [])
+        self.assertIn("no CRM record", r["body"])
+        self.assertTrue(self.q(s3)["items"]["new@z.com"]["asked_at"])
+
+    def test_email_failure_changes_nothing(self):
+        s3, api = store(QUEUE), Pipe()
+        r = post(s3, "ask", "hal@z.com", api, ses=SES(fail=True))
+        self.assertIn(lf.DAQ_ASK_FAILED_MSG, r["body"])
+        self.assertEqual(api.calls, [])
+        self.assertNotIn("asked_at", self.q(s3)["items"]["hal@z.com"])
+
+    def test_second_ask_refused(self):
+        s3 = store(QUEUE)
+        post(s3, "ask", "hal@z.com", Pipe(), ses=SES())
+        ses = SES()
+        r = post(s3, "ask", "hal@z.com", Pipe(), ses=ses)
+        self.assertIn("Already asked", r["body"])
+        self.assertEqual(ses.sent, [])
+
+    def test_comes_back_when_they_ask_again(self):
+        it = dict(QUEUE["items"]["hal@z.com"], asked_at="2030-03-18T00:00:00+00:00")
+        self.assertTrue(lf._daq_asked_state(it))
+        self.assertFalse(lf._daq_asked_state(dict(it, last_at="2030-03-19T00:00:00+00:00")))
+        self.assertFalse(lf._daq_asked_state(dict(it, details_at="2030-03-19T00:00:00+00:00")))
+        self.assertFalse(lf._daq_asked_state(QUEUE["items"]["hal@z.com"]))
+
+    def test_preview_matches_sent_text(self):
+        from html import unescape
+        s3 = store(QUEUE)
+        html = lf._render_access_queue_section(s3, now=NOW, jwt="jwt")
+        row = html.split("hal@z.com", 1)[1].split("</tr>", 1)[0]
+        bell = row.split('data-act="ask"', 1)[1]
+        body = unescape(bell.split('data-body="', 1)[1].split('"', 1)[0])
+        ses = SES()
+        lf._daq_slim_cache.update({"etag": None, "checked_at": 0.0, "by_email": None, "by_id": None})
+        post(s3, "ask", "hal@z.com", Pipe(), ses=ses)
+        self.assertEqual(lf._daq_strip_signoff(body) + "\n\n" + lf.DAQ_SIGNATURE_TEXT,
+                         ses.sent[0]["Message"]["Body"]["Text"]["Data"])
