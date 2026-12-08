@@ -1,0 +1,97 @@
+name: mailer-stats
+# Read-only, aggregate-only history of mailer sends and clicks. Prints counts per day and
+# per deal: no person ids, emails, names, IPs or user agents ever reach this (public) log.
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::271378210266:role/github-actions-deploy
+          aws-region: us-east-1
+      - name: Install boto3
+        run: pip install boto3 > /dev/null
+      - name: Mailer stats (aggregate only)
+        shell: python
+        run: |
+          import json
+          from collections import Counter, defaultdict
+          import boto3
+
+          B = "full-pipeline-cache"
+          s3 = boto3.client("s3", region_name="us-east-1")
+          pag = s3.get_paginator("list_objects_v2")
+
+          # Sends: one dedupe file per kind+subject; count recipients by UTC send date.
+          print("SENDS (recipients per send file, by UTC date)")
+          for page in pag.paginate(Bucket=B, Prefix="mailer-send-"):
+              for o in page.get("Contents", []) or []:
+                  k = o["Key"]
+                  if not k.endswith(".json") or "lock" in k or "times" in k:
+                      continue
+                  try:
+                      doc = json.loads(s3.get_object(Bucket=B, Key=k)["Body"].read())
+                  except Exception:
+                      continue
+                  if not isinstance(doc, dict):
+                      continue
+                  sa = doc.get("sent_at") if isinstance(doc.get("sent_at"), dict) else {}
+                  if sa:
+                      by_day = Counter(str(v)[:10] for v in sa.values())
+                      for d, n in sorted(by_day.items()):
+                          print(f"  {d}  {n:5d}  file {k[-17:-5]}")
+                  else:
+                      n = len(doc.get("sent") or [])
+                      print(f"  {str(o['LastModified'])[:10]}  {n:5d}  file {k[-17:-5]} (old format, file date)")
+
+          # Clicks
+          days = defaultdict(lambda: {"all": 0, "human": 0, "hpids": set(), "hdeals": Counter()})
+          deal_pids = defaultdict(set)
+          pid_days = defaultdict(set)
+          for page in pag.paginate(Bucket=B, Prefix="click-log/"):
+              for o in page.get("Contents", []) or []:
+                  try:
+                      r = json.loads(s3.get_object(Bucket=B, Key=o["Key"])["Body"].read())
+                  except Exception:
+                      continue
+                  d = o["Key"].split("/")[1]
+                  x = days[d]
+                  x["all"] += 1
+                  if str(r.get("verdict")) == "human":
+                      pid = str(r.get("pid"))
+                      did = str(r.get("did") or "(no deal: company/email link)")
+                      x["human"] += 1
+                      x["hpids"].add(pid)
+                      x["hdeals"][did] += 1
+                      deal_pids[did].add(pid)
+                      pid_days[pid].add(d)
+
+          names = {}
+          try:
+              raw = json.loads(s3.get_object(Bucket=B, Key="deals.json")["Body"].read())
+              for dl in (raw.get("deals") if isinstance(raw, dict) else raw) or []:
+                  co = dl.get("company") if isinstance(dl.get("company"), dict) else {}
+                  names[str(dl.get("id"))] = (co.get("name") or dl.get("name") or "")[:40]
+          except Exception as e:
+              print("deals.json unreadable:", type(e).__name__)
+
+          print("\nCLICKS BY DAY (all clicks | human clicks | distinct human clickers | top deals)")
+          for d in sorted(days):
+              x = days[d]
+              top = ", ".join(f"{names.get(k, k)} {v}" for k, v in x["hdeals"].most_common(4))
+              print(f"  {d}  {x['all']:6d} | {x['human']:4d} | {len(x['hpids']):4d} | {top}")
+
+          print("\nDEALS BY DISTINCT HUMAN CLICKERS (all time, top 30)")
+          for did, ps in sorted(deal_pids.items(), key=lambda kv: -len(kv[1]))[:30]:
+              print(f"  {len(ps):4d}  {did}  {names.get(did, '')}")
+
+          rep = Counter(len(v) for v in pid_days.values())
+          print("\nHUMAN CLICKERS BY NUMBER OF DAYS THEY CLICKED")
+          for n in sorted(rep):
+              print(f"  {n:3d} day(s): {rep[n]} people")
+          print("Total distinct human clickers:", len(pid_days))
