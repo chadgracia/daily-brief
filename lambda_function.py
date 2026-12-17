@@ -4501,8 +4501,175 @@ def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, 
         + _mailer_table("Sell orders — current availability", sells, person_id, None, logos)
         + _mailer_buy_table("Buy orders — active demand", buys, person_id, buyer_counts, logos)
         + MAILER_SIGNATURE_HTML
+        + _weekly_unsub_footer_html(person_id)
         + "</div>"
     )
+
+
+# ── Weekly mailer unsubscribe ────────────────────────────────────────────────
+# Footer link -> GET shows a confirm page (never writes; scanners prefetch links) ->
+# the button POSTs -> token + _classify_click -> the person goes on the S3
+# suppression list FIRST (this is what keeps them off every bulk list send), then
+# Pipeline Weekly Newsletter -> Unsubscribed, a Pipeline note and an email to Chad.
+WEEKLY_UNSUB_KEY = "mailer-unsubscribed.json"   # {"pids": {pid: {...}}, "emails": {email: pid}}
+NEWSLETTER_UNSUBSCRIBED = 6609023               # Weekly Newsletter option "Unsubscribed"
+
+
+def _weekly_unsub_url(person_id):
+    return (MAILER_BASE_URL + "?view=unsub&pid=" + str(person_id)
+            + "&t=" + _mailer_token(person_id, "unsub"))
+
+
+def _weekly_unsub_footer_html(person_id):
+    if _normalize_id(person_id) is None:
+        return ""
+    return ('<p style="font-size:12px;color:#6b7280;margin:16px 0 0 0;">'
+            "Don&rsquo;t want these weekly updates? "
+            '<a href="' + _weekly_unsub_url(person_id).replace("&", "&amp;") + '" '
+            'style="color:#6b7280;text-decoration:underline;">Unsubscribe</a></p>')
+
+
+def _load_unsubscribed(s3):
+    """Suppression list. Missing file = nobody yet; any other read error raises,
+    so a bulk send never goes out without it."""
+    try:
+        data = _fetch_json(s3, WEEKLY_UNSUB_KEY)
+    except Exception as e:
+        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404") or "NoSuchKey" in str(e):
+            return {"pids": {}, "emails": {}}
+        raise
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("pids"), dict):
+        data["pids"] = {}
+    if not isinstance(data.get("emails"), dict):
+        data["emails"] = {}
+    return data
+
+
+def _row_unsubscribed(row, unsub):
+    pid = _normalize_id(row[2]) if len(row) > 2 else None
+    if pid is not None and str(pid) in unsub.get("pids", {}):
+        return True
+    emails = unsub.get("emails", {})
+    return any(isinstance(e, str) and e.strip().lower() in emails for e in _mailer_row_emails(row))
+
+
+_UNSUB_SCRIPT = (
+    '<script>document.getElementById("go").addEventListener("click",function(){'
+    'var b=document.getElementById("go");b.disabled=true;b.textContent="One moment\\u2026";'
+    'fetch(window.location.href,{method:"POST"})'
+    ".then(function(r){return r.json();})"
+    '.then(function(j){document.getElementById("msg").innerHTML=j.message||"Done.";'
+    'document.getElementById("sub").style.display="none";b.style.display="none";})'
+    '.catch(function(){document.getElementById("msg").innerHTML='
+    '"Something went wrong &mdash; please reply to any of our emails and we&rsquo;ll remove you.";'
+    'b.style.display="none";});});</script>'
+)
+
+
+def _weekly_unsub_page():
+    return {"statusCode": 200,
+            "headers": {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"},
+            "body": ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                     '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                     '<meta name="robots" content="noindex">'
+                     "<title>Weekly updates</title></head>"
+                     '<body style="font-family:-apple-system,BlinkMacSystemFont,'
+                     "'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2937;"
+                     'max-width:560px;margin:80px auto;padding:0 24px;text-align:center;">'
+                     '<h1 id="msg" style="font-size:22px;">Unsubscribe from the weekly updates?</h1>'
+                     '<p id="sub" style="font-size:15px;color:#374151;">Confirm below and we&rsquo;ll '
+                     "stop sending the weekly Pre-IPO Highlights email.</p>"
+                     '<p><button type="button" id="go" style="background:#3d5a73;color:#ffffff;font-size:15px;'
+                     'font-weight:600;padding:12px 24px;border:none;border-radius:6px;cursor:pointer;'
+                     'font-family:inherit;">Unsubscribe</button></p>'
+                     "<noscript>Please reply to any of our emails and we&rsquo;ll remove you.</noscript>"
+                     '<p style="color:#6b7280;font-size:14px;">Chad Gracia &middot; Gracia Group '
+                     "&middot; Rainmaker Securities</p>" + _UNSUB_SCRIPT + "</body></html>")}
+
+
+def _json_msg(ok, message):
+    return {"statusCode": 200, "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"ok": ok, "message": message})}
+
+
+def _handle_weekly_unsub(params, method="GET", meta=None):
+    pid_raw = str(params.get("pid") or "").strip()
+    token = str(params.get("t") or "").strip()
+    if not pid_raw.isdigit():
+        return {"statusCode": 400, "body": "Bad link"}
+    if not hmac.compare_digest(token, _mailer_token(pid_raw, "unsub")):
+        return {"statusCode": 403, "body": "Invalid link"}
+    pid = int(pid_raw)
+    if method != "POST":
+        return _weekly_unsub_page()
+    done = _json_msg(True, "You&rsquo;re unsubscribed from the weekly updates.")
+    ses = boto3.client("ses", region_name=SES_REGION)
+    person_url = "https://app.pipelinecrm.com/people/" + str(pid)
+
+    def _tell_chad(subject, text):
+        try:
+            ses.send_email(Source=FROM_ADDR, Destination={"ToAddresses": TO_ADDRS},
+                           Message={"Subject": {"Data": subject, "Charset": "UTF-8"},
+                                    "Body": {"Text": {"Data": text, "Charset": "UTF-8"}}})
+        except Exception as e:
+            print(f"weekly unsub notify failed pid={pid}: {type(e).__name__}")
+
+    try:
+        s3 = boto3.client("s3", region_name=S3_REGION)
+        if _classify_click(s3, meta, pid) != "human":
+            _tell_chad("Weekly unsubscribe: check person " + str(pid),
+                       "Someone pressed Unsubscribe on the weekly mailer for person " + str(pid)
+                       + ", but the click looked automated, so nothing was changed.\n"
+                       "If this is a real request, set Weekly Newsletter to Unsubscribed by hand.\n\n"
+                       "Person: " + person_url + "\n")
+            return done
+        who, who_email, jwt = "Person " + str(pid), "", None
+        try:
+            jwt = get_jwt()
+            cur = call_pipeline_api("GET", f"/people/{pid}.json", jwt=jwt)
+            person = cur["data"] if cur.get("status") == 200 and isinstance(cur.get("data"), dict) else {}
+            who = _person_full_name(person) or who
+            who_email = _person_email(person) or ""
+        except Exception as e:
+            print(f"weekly unsub person lookup failed pid={pid}: {type(e).__name__}")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        unsub = _load_unsubscribed(s3)
+        unsub["pids"][str(pid)] = {"name": who, "email": who_email, "at": now_iso}
+        if who_email:
+            unsub["emails"][who_email.strip().lower()] = str(pid)
+        s3.put_object(Bucket=S3_BUCKET, Key=WEEKLY_UNSUB_KEY,
+                      Body=json.dumps(unsub).encode("utf-8"), ContentType="application/json")
+        pipeline_ok = False
+        if jwt:
+            try:
+                r = call_pipeline_api("PUT", f"/people/{pid}.json",
+                                      {"person": {"custom_fields": {CF_NEWSLETTER: NEWSLETTER_UNSUBSCRIBED}}},
+                                      jwt=jwt)
+                pipeline_ok = r.get("status") == 200
+                call_pipeline_api("POST", "/notes.json",
+                                  {"note": {"content": "Unsubscribed from the weekly mailer via email link "
+                                                       + now_iso[:10],
+                                            "note_category_id": 69759, "person_id": pid}},
+                                  jwt=jwt)
+            except Exception as e:
+                print(f"weekly unsub pipeline write failed pid={pid}: {type(e).__name__}")
+        _tell_chad("Weekly unsubscribe: " + who,
+                   who + " (" + who_email + ") unsubscribed from the weekly mailer.\n"
+                   "They are on the suppression list and will be skipped on every bulk list send.\n"
+                   + ("Pipeline Weekly Newsletter set to Unsubscribed.\n" if pipeline_ok else
+                      "Pipeline update FAILED: set Weekly Newsletter to Unsubscribed by hand.\n")
+                   + "\nPerson: " + person_url + "\n")
+        return done
+    except Exception as e:
+        print(f"weekly unsub failed pid={pid_raw}: {type(e).__name__}")
+        _tell_chad("Weekly unsubscribe FAILED: person " + str(pid),
+                   "An unsubscribe for person " + str(pid) + " could not be saved. "
+                   "Please unsubscribe them by hand.\n\nPerson: " + person_url + "\n")
+        return _json_msg(False, "Something went wrong &mdash; please reply to any of our "
+                                "emails and we&rsquo;ll remove you.")
 
 
 CF_PERSON_DAILY_MAILER = "custom_label_4006998"
@@ -5815,6 +5982,11 @@ def _bulk_recipients(search_id, referral_emails, lim_raw="", log_blocked=False):
     rows, missing = _fetch_mailer_rows(search_id)
     all_rows = list(rows)
     rows, blocked_rows = _split_blocked(rows)
+    unsub = _load_unsubscribed(boto3.client("s3", region_name=S3_REGION))
+    unsub_rows = [r for r in rows if _row_unsubscribed(r, unsub)]
+    if unsub_rows:
+        rows = [r for r in rows if not _row_unsubscribed(r, unsub)]
+        blocked_rows = blocked_rows + unsub_rows
     if log_blocked:
         for r in blocked_rows:
             print(f"mailer blocked: {r[1]}")
@@ -8472,6 +8644,8 @@ def handle_http_request(event):
         return _handle_mailer_click(params, _method, _meta)
     if isinstance(params, dict) and params.get("view") == "daily":
         return _handle_daily_signup(params, _method, _meta)
+    if isinstance(params, dict) and params.get("view") == "unsub":
+        return _handle_weekly_unsub(params, _method, _meta)
     if isinstance(params, dict) and params.get("view") == "pd-event":
         return _handle_pd_event(event, _method, _meta)
     key = params.get("key") if isinstance(params, dict) else None
