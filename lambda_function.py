@@ -8632,6 +8632,107 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
                                            "Cache-Control": "no-store"}, "body": ""}
 
 
+# ── Approve / decline link from the "Access request" email ────────────────────
+# trades emails Chad ?view=access-approve&t=<token> and stores sha256(token) on the queue
+# item ('link_hash', 'link_at'). GET only shows the request (mail scanners open links, so
+# opening must never approve anyone); the buttons POST and run the queue's own Approve /
+# Decline. The token reaches one item only, and these pages never contain the page key.
+DAQ_LINK_TTL = 30 * 86400
+_DAQ_LINK_TOKEN = re.compile(r"^[0-9a-f]{64}$")
+DAQ_LINK_GONE_MSG = "This request has already been handled, or the link has expired."
+
+
+def _daq_link_page(title, inner, status=200):
+    return {"statusCode": status,
+            "headers": {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                        "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow",
+                        "X-Frame-Options": "DENY"},
+            "body": ('<!doctype html><html><head><meta charset="utf-8">'
+                     '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                     f'<title>{escape(title)}</title></head>'
+                     '<body style="font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px">'
+                     f'<h2 style="font-size:20px">{escape(title)}</h2>{inner}</body></html>')}
+
+
+def _daq_link_item(queue, token, now):
+    """(email, item) whose stored link_hash matches the token and is not expired; else (None, None)."""
+    want = hashlib.sha256(token.encode()).hexdigest()
+    items = queue.get("items") if isinstance(queue.get("items"), dict) else {}
+    for email, it in items.items():
+        if not isinstance(it, dict) or not hmac.compare_digest(str(it.get("link_hash") or "").encode(), want.encode()):
+            continue
+        try:
+            if now - datetime.fromisoformat(str(it.get("link_at"))).timestamp() <= DAQ_LINK_TTL:
+                return email, it
+        except (TypeError, ValueError):
+            pass
+        break
+    return None, None
+
+
+def _handle_access_approve(event, params, method, s3=None, jwt=None, now=None, ses=None):
+    """?view=access-approve&t=<token>: GET shows one request, POST approves / declines it."""
+    token = str(params.get("t") or "")
+    if not _DAQ_LINK_TOKEN.match(token):
+        return {"statusCode": 403, "body": "Forbidden"}
+    now = time.time() if now is None else now
+    try:
+        s3 = s3 or boto3.client("s3", region_name=S3_REGION)
+        email, item = _daq_link_item(_daq_read(s3, DAQ_QUEUE_KEY), token, now)
+    except Exception as e:
+        print(f"access-approve: queue unreadable ({type(e).__name__})")
+        return _daq_link_page("Access request", "<p>The queue could not be read. Please try again.</p>")
+    if not email:
+        return _daq_link_page("Access request", f"<p>{escape(DAQ_LINK_GONE_MSG)}</p>")
+    people = _daq_people(s3)
+    act = (_daq_form(event).get("act") or "").strip() if method == "POST" else ""
+    if act in ("approve", "decline"):
+        # Record created after the form was sent: link it first, as the brief does.
+        _daq_catch_up(s3, {email: dict(item)}, people, now, jwt)
+        if _daq_person_cleared(_daq_resolve(email, item, people)[0], people):
+            _daq_drop_items(s3, [email])
+            return _daq_link_page("Access request", f"<p>{escape(DAQ_ALREADY_CLEARED_MSG)}</p>")
+        from urllib.parse import urlencode
+        r = _handle_access_queue_post({"body": urlencode({"act": act, "email": email})},
+                                      s3=s3, jwt=jwt, now=now, ses=ses)
+        if r.get("statusCode") == 303:
+            return (_daq_link_page("Approved", f"<p>{escape(email)} now has access and has been emailed a link.</p>")
+                    if act == "approve" else
+                    _daq_link_page("Declined", f"<p>{escape(email)} was set to Hold. Nothing was sent.</p>"))
+        # Message only: the queue's own page links back with the page key.
+        m = re.search(r"<p>(.*?)</p>", str(r.get("body") or ""), re.S)
+        return _daq_link_page("Access request", f"<p>{m.group(1) if m else 'Nothing changed.'}</p>")
+    pid, name, company, level = _daq_resolve(email, item, people)
+    form_name = " ".join(x for x in (str(item.get("first_name") or "").strip(),
+                                     str(item.get("last_name") or "").strip()) if x)
+    li = _daq_linkedin(item.get("linkedin"))
+
+    def link(url):
+        return f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>'
+
+    rows = [("Email", escape(email)), ("Country", escape(str(item.get("country") or ""))),
+            ("Employer", escape(str(item.get("employer") or company or ""))),
+            ("LinkedIn", link(li) if li else ""),
+            ("Accredited", escape(DAQ_ACCREDITED.get(item.get("accredited"), ""))),
+            ("Investor Level", escape(level)),
+            ("Pipeline", link(f"https://app.pipelinecrm.com/people/{pid}") if pid else "")]
+    table = "".join(f'<tr><td style="padding:4px 16px 4px 0;color:#6b7280">{k}</td><td>{v or "(not given)"}</td></tr>'
+                    for k, v in rows)
+
+    def btn(a, label, color):
+        return (f'<button type="submit" name="act" value="{a}" style="padding:12px 28px;font-size:16px;'
+                f'border:1px solid {color};background:{color};color:#fff;border-radius:6px;cursor:pointer;'
+                f'margin:0 10px 0 0">{label}</button>')
+
+    return _daq_link_page(
+        f"Access request: {form_name or _daq_real_name(name) or email}",
+        f'<table style="font-size:15px">{table}</table>'
+        f'<form method="post" action="?view=access-approve&amp;t={token}" style="margin:24px 0 0">'
+        f'{btn("approve", "Approve", "#15803d")}{btn("decline", "Decline", "#b91c1c")}</form>'
+        '<p style="font-size:13px;color:#6b7280">Approve sets Investor Level to Substantive and emails them a link '
+        'to the deal. Decline sets Hold and sends nothing.</p>')
+
+
 def handle_http_request(event):
     params = event.get("queryStringParameters") or {}
     _method = ((event.get("requestContext") or {}).get("http") or {}).get("method", "GET")
@@ -8648,6 +8749,8 @@ def handle_http_request(event):
         return _handle_weekly_unsub(params, _method, _meta)
     if isinstance(params, dict) and params.get("view") == "pd-event":
         return _handle_pd_event(event, _method, _meta)
+    if isinstance(params, dict) and params.get("view") == "access-approve":
+        return _handle_access_approve(event, params, _method)
     key = params.get("key") if isinstance(params, dict) else None
     expected = os.environ.get("BRIEF_PAGE_KEY")
     if not expected or key != expected:
