@@ -18,6 +18,11 @@ if "boto3" not in sys.modules:
 
 import lambda_function as lf  # noqa: E402
 
+# Bulk sends re-read the restricted flags first; that gate has its own tests (test_restricted_refresh).
+REAL_RESTRICTED_GATE = lf._restricted_send_gate
+lf._restricted_send_gate = lambda s3: ""
+lf._restricted_names_cache["at"] = 9e12  # tests never read the real list
+
 TT, PD, BUY = "custom_label_3759163", "custom_label_4011837", "custom_label_3322093"
 
 

@@ -44,5 +44,40 @@ class Refresh(unittest.TestCase):
         self.assertIn("could not", self.run_it([], [], ok=False, daily=True)[0])
 
 
+class Mailers(unittest.TestCase):
+    """Weekly and news mailers: restricted companies are never offered or sent."""
+    def setUp(self):
+        p = mock.patch("builtins.print"); p.start(); self.addCleanup(p.stop)
+        self.addCleanup(lambda: lf._restricted_names_cache.update(at=9e12, names=frozenset()))
+        lf._restricted_names_cache.update(at=9e12, names=frozenset({"badco"}))
+
+    def test_restricted_dropped_everywhere(self):
+        self.assertTrue(lf._is_no_solicit("Bad Co"))
+        self.assertTrue(lf._is_no_solicit("OpenEvidence"))
+        self.assertFalse(lf._is_no_solicit("Acme"))
+        self.assertFalse(lf._is_no_solicit(""))
+        d = [{"id": i, "company": {"id": i, "name": n}, "deal_stage": {"id": lf.STAGE_FIRM}, "custom_fields": {}} for i, n in ((1, "BadCo"), (2, "Acme"))]
+        with mock.patch.object(lf, "_deal_side", lambda x: "SELL"):
+            self.assertEqual([x["id"] for x in lf._mailer_eligible(d)[0]], [2])
+        content, cut = lf._news_send_content({"items": [{"company": "BadCo"}, {"company": "Acme"}]})
+        self.assertEqual(([i["company"] for i in content["items"]], cut), (["Acme"], 1))
+
+    def test_send_gate(self):
+        from test_partner_desk import REAL_RESTRICTED_GATE as gate
+        now = datetime.now(timezone.utc).isoformat()
+        for ok, objs, refused in ((True, {}, False), (False, {"built_at": now}, False),
+                                  (False, {"built_at": "2026-01-01T00:00:00+00:00"}, True), (False, None, True)):
+            s3 = S3({} if objs is None else {(B, lf.RESTRICTED_KEY): json.dumps(objs).encode()})
+            with mock.patch.object(lf, "refresh_restricted", return_value={"ok": ok}):
+                self.assertEqual(bool(gate(s3)), refused, (ok, objs))
+
+    def test_sends_refused_when_gate_fails(self):
+        with mock.patch.object(lf, "_restricted_send_gate", return_value="Nothing sent: x"), \
+                mock.patch.object(lf.boto3, "client", return_value=S3({})), \
+                mock.patch.object(lf, "_acquire_send_lock", side_effect=AssertionError("must not start")):
+            for h in (lf._handle_mailer_send, lf._handle_news_send):
+                self.assertEqual(h({"subject": "s"})["statusCode"], 503)
+
+
 if __name__ == "__main__":
     unittest.main()

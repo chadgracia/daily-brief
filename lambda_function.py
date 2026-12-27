@@ -80,8 +80,47 @@ def _co_lookup_name(name):
 NO_SOLICIT_COMPANIES = {"openevidence"}
 
 
+_restricted_names_cache = {"at": 0.0, "names": frozenset()}
+
+
+def _norm_company(name):
+    return str(name or "").strip().lower().replace(" ", "")
+
+
+def _restricted_names():
+    """Normalized names in restricted-issuers.json, cached 10 min; unreadable keeps the last."""
+    c = _restricted_names_cache
+    if time.time() - c["at"] > 600:
+        c["at"] = time.time()
+        try:
+            obj = boto3.client("s3", region_name=S3_REGION).get_object(Bucket=S3_BUCKET, Key="restricted-issuers.json")
+            rows = json.loads(obj["Body"].read()).get("companies") or []
+            c["names"] = frozenset(_norm_company(r.get("name")) for r in rows if r.get("name"))
+        except Exception as e:
+            print(f"restricted: list not read ({type(e).__name__})")
+    return c["names"]
+
+
 def _is_no_solicit(name):
-    return str(name or "").strip().lower().replace(" ", "") in NO_SOLICIT_COMPANIES
+    """Never marketed: the General Counsel list above, or RMS Restricted in Pipeline."""
+    n = _norm_company(name)
+    return bool(n) and (n in NO_SOLICIT_COMPANIES or n in _restricted_names())
+
+
+def _restricted_send_gate(s3):
+    """Called before a bulk send: re-read the RMS Restricted flags so one set today counts.
+    Returns an error text when the list can't be trusted (the send is then refused), else ''."""
+    res = refresh_restricted(s3=s3, mark=False)
+    _restricted_names_cache["at"] = 0.0
+    if res.get("ok"):
+        return ""
+    try:
+        built = _daq_ts(_daq_read(s3, RESTRICTED_KEY).get("built_at"))
+        if built is not None and time.time() - built < 3 * 86400:
+            return ""
+    except Exception:
+        pass
+    return "Nothing sent: the restricted-company list could not be checked. Please try again in a few minutes."
 
 CF_PERSON_SELL_INTERESTS = "custom_label_3759156"
 CF_PERSON_HOLD_INTERESTS = "custom_label_3740611"
@@ -6204,6 +6243,10 @@ def _handle_news_send(body):
     sid_raw = str(body.get("search_id") or "").strip()
     search_id = int(sid_raw) if sid_raw.isdigit() else MAILER_SEARCH_ID
     s3 = boto3.client("s3", region_name=S3_REGION)
+    gate = _restricted_send_gate(s3)
+    if gate:
+        return {"statusCode": 503, "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "error": gate})}
     content = _news_send_content(_load_news_mailer(s3))[0]
     if not content.get("items") and not str(content.get("intro") or "").strip():
         return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
@@ -6405,7 +6448,7 @@ def _render_news_composer(pid):
     send_content, n_blocked = _news_send_content(content)
     email_html = _render_news_email("Chad", pid, send_content)
     blocked_html = ('<p style="color:#b91c1c;font-size:13px;font-weight:600;margin:0 0 12px 0;">'
-                    "OpenEvidence item removed &mdash; RMS no-solicitation notice.</p>"
+                    "Restricted company item removed &mdash; RMS does not trade it.</p>"
                     if n_blocked else "")
     vis_warning = _news_visibility_warning(_news_visibility_blocks(s3, send_content))
     if vis_warning:
@@ -6519,6 +6562,10 @@ def _handle_mailer_send(body):
         return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
                 "body": json.dumps({"ok": False, "error": "subject required"})}
     s3 = boto3.client("s3", region_name=S3_REGION)
+    gate = _restricted_send_gate(s3)
+    if gate:
+        return {"statusCode": 503, "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "error": gate})}
     deals = (_fetch_json(s3, "deals.json") or {}).get("deals", []) or []
     counts = _mailer_buyer_counts(s3)
     sells_all, buys_all = _mailer_eligible(deals, counts, s3)
@@ -6866,7 +6913,7 @@ def _restricted_mail(subject, text, ses=None):
         print(f"restricted: notice email failed ({type(e).__name__})")
 
 
-def refresh_restricted(daily=False, s3=None, ses=None, now=None):
+def refresh_restricted(daily=False, s3=None, ses=None, now=None, mark=True):
     """Rebuild the restricted list and email Chad what changed. Never raises."""
     now = time.time() if now is None else now
     hourly = None
@@ -6874,7 +6921,7 @@ def refresh_restricted(daily=False, s3=None, ses=None, now=None):
         s3 = s3 or boto3.client("s3", region_name=S3_REGION)
         if daily:
             hourly = _daq_ts(_daq_read(s3, RESTRICTED_HOURLY_KEY).get("at"))
-        else:
+        elif mark:
             try:
                 _daq_write(s3, RESTRICTED_HOURLY_KEY,
                            {"at": datetime.fromtimestamp(now, timezone.utc).isoformat()})

@@ -18,6 +18,7 @@
 
 ## Restricted issuers refresh
 - `refresh_restricted` rebuilds `restricted-issuers.json`: hourly via EventBridge schedule `daily-brief-build-restricted` (payload `{"action": "build_restricted"}`), and in the daily brief run as a backup. Chad is emailed when a company is added or removed, when the daily refresh fails, or when the hourly schedule stops after having run.
+- Mailers: `_is_no_solicit` covers the GC list and the restricted list (composer, weekly, news, clicks). `_restricted_send_gate` re-reads the flags before every bulk send and refuses the send if they can't be checked.
 
 ## SECURITY RULES — MANDATORY (read before any change)
 
