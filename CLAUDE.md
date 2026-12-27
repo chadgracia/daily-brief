@@ -16,6 +16,9 @@
 - `?view=access-close&t=` = the "Close my request" link: GET shows a button, only POST closes. No address in the URL, no Pipeline write.
 - Automatically emailed firm addresses stay in the main list; free-mail ones are parked (`_daq_parked`). Tests: `tests/test_auto_ask.py`.
 
+## Restricted issuers refresh
+- `refresh_restricted` rebuilds `restricted-issuers.json`: hourly via EventBridge schedule `daily-brief-build-restricted` (payload `{"action": "build_restricted"}`), and in the daily brief run as a backup. Chad is emailed when a company is added or removed, when the daily refresh fails, or when the hourly schedule stops after having run.
+
 ## SECURITY RULES — MANDATORY (read before any change)
 
 This repo is PUBLIC, and so are its GitHub Actions logs. Secrets have leaked from Chad's repos 5-6 times. Never again.

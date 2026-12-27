@@ -128,7 +128,7 @@ class BuildRestricted(unittest.TestCase):
 class ScheduledEvent(unittest.TestCase):
     def test_early_return_before_any_routing(self):
         sentinel = {"ok": True, "sentinel": 1}
-        with mock.patch.object(lf, "build_restricted", return_value=sentinel) as br, \
+        with mock.patch.object(lf, "refresh_restricted", return_value=sentinel) as br, \
                 mock.patch.object(lf, "_build_brief_html") as brief, \
                 mock.patch.object(lf, "handle_http_request") as http, \
                 mock.patch.object(lf.boto3, "client", create=True) as client:

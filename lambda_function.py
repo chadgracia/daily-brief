@@ -6849,6 +6849,65 @@ def build_restricted():
             "restricted_count": len(restricted)}
 
 
+# Refreshed hourly by an EventBridge schedule ({"action": "build_restricted"}) and, as a
+# backup, by the daily brief run. Chad is emailed when a company is added or removed, when
+# the daily refresh fails, or when an hourly schedule that was running has stopped.
+RESTRICTED_HOURLY_KEY = "restricted-refresh.json"
+RESTRICTED_STALE_AFTER = 8 * 3600
+
+
+def _restricted_mail(subject, text, ses=None):
+    try:
+        (ses or boto3.client("ses", region_name=SES_REGION)).send_email(
+            Source=FROM_ADDR, Destination={"ToAddresses": TO_ADDRS},
+            Message={"Subject": {"Data": subject, "Charset": "UTF-8"},
+                     "Body": {"Text": {"Data": text, "Charset": "UTF-8"}}})
+    except Exception as e:
+        print(f"restricted: notice email failed ({type(e).__name__})")
+
+
+def refresh_restricted(daily=False, s3=None, ses=None, now=None):
+    """Rebuild the restricted list and email Chad what changed. Never raises."""
+    now = time.time() if now is None else now
+    hourly = None
+    try:
+        s3 = s3 or boto3.client("s3", region_name=S3_REGION)
+        if daily:
+            hourly = _daq_ts(_daq_read(s3, RESTRICTED_HOURLY_KEY).get("at"))
+        else:
+            try:
+                _daq_write(s3, RESTRICTED_HOURLY_KEY,
+                           {"at": datetime.fromtimestamp(now, timezone.utc).isoformat()})
+            except Exception as e:
+                print(f"restricted: hourly marker not saved ({type(e).__name__})")
+        old = _daq_read(s3, RESTRICTED_KEY)
+        res = build_restricted()
+        if res.get("ok"):
+            new = _daq_read(s3, RESTRICTED_KEY)
+            before = {str(c.get("id")): str(c.get("name") or c.get("id")) for c in old.get("companies") or []}
+            after = {str(c.get("id")): str(c.get("name") or c.get("id")) for c in new.get("companies") or []}
+            added = [after[i] for i in after if i not in before]
+            gone = [before[i] for i in before if i not in after]
+            if old and (added or gone):
+                lines = ([f"Now restricted: {', '.join(added)}"] if added else []) + (
+                    [f"No longer restricted: {', '.join(gone)}"] if gone else [])
+                _restricted_mail("Restricted list updated: " + ", ".join(added + gone),
+                                 "\n".join(lines) + "\n\nFull list: " + (", ".join(after.values()) or "none")
+                                 + "\n\nThis follows the RMS Restricted field on the company in Pipeline.\n", ses)
+    except Exception as e:
+        print(f"ERROR refresh_restricted: {type(e).__name__}")
+        res = {"ok": False, "reason": type(e).__name__}
+    if daily:
+        if not res.get("ok"):
+            _restricted_mail("Restricted list could not be refreshed",
+                             f"This morning's refresh failed: {res.get('reason')}\nThe previous list is still in use.\n", ses)
+        elif hourly is not None and now - hourly > RESTRICTED_STALE_AFTER:
+            _restricted_mail("Restricted list: the hourly refresh has stopped",
+                             "This morning's run brought the list up to date, but new restrictions will take up to a "
+                             "day until the AWS schedule daily-brief-build-restricted is running again.\n", ses)
+    return res
+
+
 CLICKS_PAGE_MAX = 2000
 PIPELINE_PERSON_LINK = "https://app.pipelinecrm.com/people/{}"
 PIPELINE_DEAL_LINK = "https://app.pipelinecrm.com/deals/{}"
@@ -9228,7 +9287,7 @@ def handle_http_request(event):
 def lambda_handler(event, context):
     # Scheduled restricted-issuers rebuild: must return before any brief/mailer routing.
     if isinstance(event, dict) and event.get("action") == "build_restricted":
-        return build_restricted()
+        return refresh_restricted()
 
     http = (event.get("requestContext") or {}).get("http")
     if http:
@@ -9250,6 +9309,7 @@ def lambda_handler(event, context):
     try:
         build_partner_desk_access(boto3.client("s3", region_name=S3_REGION))
     finally:
+        refresh_restricted(daily=True)
         _daq_auto_ask_run(time_left=getattr(context, "get_remaining_time_in_millis", None))
 
     return {
