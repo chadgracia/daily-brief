@@ -19,5 +19,5 @@ jobs:
       - run: |
           date -u
           for k in partner-desk/access.json restricted-issuers.json deal-gate/ask-log.json; do
-            echo "$k $(aws s3api head-object --bucket full-pipeline-cache --key "$k" --query LastModified --output text 2>&1 | tail -1)"
+            echo "$k $(aws s3api list-objects-v2 --bucket full-pipeline-cache --prefix "$k" --max-items 1 --query "Contents[0].LastModified" --output text 2>&1 | head -1)"
           done
