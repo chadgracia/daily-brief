@@ -17,7 +17,7 @@
 - Automatically emailed firm addresses stay in the main list; free-mail ones are parked (`_daq_parked`). Tests: `tests/test_auto_ask.py`.
 
 ## Restricted issuers refresh
-- `refresh_restricted` rebuilds `restricted-issuers.json`: hourly via EventBridge schedule `daily-brief-build-restricted` (payload `{"action": "build_restricted"}`), and in the daily brief run as a backup. Chad is emailed when a company is added or removed, when the daily refresh fails, or when the hourly schedule stops after having run.
+- `refresh_restricted` rebuilds `restricted-issuers.json` in the daily brief run (~5am Kyiv) and before every bulk send (Chad, Dec 27 2026: daily is fine, no hourly schedule; `{"action": "build_restricted"}` still works by hand). Chad is emailed when a company is added or removed, or when the daily refresh fails.
 - Mailers: `_is_no_solicit` covers the GC list and the restricted list (composer, weekly, news, clicks). `_restricted_send_gate` re-reads the flags before every bulk send and refuses the send if they can't be checked.
 
 ## SECURITY RULES — MANDATORY (read before any change)
