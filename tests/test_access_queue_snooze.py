@@ -76,8 +76,7 @@ class Snooze(unittest.TestCase):
         self.assertIn('value="decline"', snoozed)
         self.assertIn(">Snooze<", main)
         self.assertIn("#6b7280", main)
-        self.assertIn("Snooze hides the request for 30 days and sends nothing; it comes back sooner "
-                      "if they ask again.", html)
+        self.assertIn("Snooze hides the request for 30 days;", html)
 
     def test_no_snoozed_section_when_none(self):
         html = render(store({"items": {"hal@z.com": item("hal@z.com", "302")}, "declined": {}}))

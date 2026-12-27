@@ -286,7 +286,7 @@ class ApprovalEmail(unittest.TestCase):
         self.assertIn('<a href="https://www.linkedin.com/in/hal" target="_blank" rel="noopener noreferrer"', html)
         self.assertEqual(html.count(">LinkedIn</a>"), 1)
         self.assertNotIn("javascript:", html)
-        self.assertIn("emails the person a link back to the deal. Decline sets Hold and sends nothing.", html)
+        self.assertIn("Decline sets Hold;", html)
 
 
 class CatchUp(unittest.TestCase):

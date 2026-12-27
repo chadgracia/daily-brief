@@ -7702,11 +7702,257 @@ def _daq_asked_state(it):
     at = _daq_ts(it.get("asked_at"))
     if at is None:
         return False
-    for k in ("last_at", "details_at"):
+    for k in ("last_at", "details_at", "replied_at"):
         t = _daq_ts(it.get(k))
         if t is not None and t > at:
             return False
     return True
+
+
+# ── Automatic requests for LinkedIn / IQF ─────────────────────────────────────
+# Runs once a day after the scheduled brief email. First request 1 day after the person asks
+# for access, then reminders 3, 7 and 21 days after that first request, then nothing. The log
+# is the source of truth for counts and stops: trades rewrites queue items when someone asks
+# again, and dropped items can be re-queued, but neither may restart a series.
+DAQ_AUTO_ASK = True                          # False = no automatic emails (bells still work)
+DAQ_ASK_LOG_KEY = "deal-gate/ask-log.json"   # {email: {count, series_at, last_at, stop, stop_at}}
+DAQ_AUTO_FIRST_AFTER = 86400
+DAQ_AUTO_REMIND_DAYS = (3, 7, 21)            # days after the first request
+DAQ_AUTO_MIN_GAP = 3 * 86400
+DAQ_AUTO_SLACK = 2 * 3600                    # the daily run drifts by minutes
+DAQ_AUTO_MAX_AGE = 30 * 86400                # never start a series on an old request
+DAQ_AUTO_MAX_PER_RUN = 15
+DAQ_EMAIL_STATUS_BAD = frozenset({3940558, 4943722, 4781320})   # Bouncing, Blocked, Unsubscribed
+DAQ_CLOSED_MSG = "Your request is closed. We won&rsquo;t email you about it again."
+
+
+def _daq_log_entry(log, email, item):
+    """The person's log entry; requests sent before the log existed count from the item."""
+    e = dict(log.get(email)) if isinstance(log.get(email), dict) else {}
+    n = _daq_ask_count(item)
+    if n > int(e.get("count") or 0):
+        e.update(count=n, last_at=item.get("asked_at"))
+    return e
+
+
+def _daq_auto_next(email, item, log):
+    """(epoch the next automatic email is due, '') or (None, why there is none)."""
+    e = _daq_log_entry(log, email, item)
+    if e.get("stop"):
+        return None, str(e["stop"])
+    if item.get("snoozed_until"):
+        return None, "snoozed"
+    if item.get("replied_at"):
+        return None, "replied"
+    if _daq_linkedin(item.get("linkedin")):
+        return None, "LinkedIn given"
+    n, last = int(e.get("count") or 0), _daq_ts(e.get("last_at"))
+    if n == 0:
+        first = _daq_ts(item.get("first_at") or item.get("last_at"))
+        return (None, "no date") if first is None else (first + DAQ_AUTO_FIRST_AFTER, "")
+    if last is None:
+        return None, "no date"
+    details = _daq_ts(item.get("details_at"))
+    if details is not None and details > last:
+        return None, "sent details"
+    series = _daq_ts(e.get("series_at"))
+    if series is None:                       # first asked before automation: one reminder only
+        return (None, "finished") if n >= 2 else (last + DAQ_AUTO_REMIND_DAYS[0] * 86400, "")
+    if n > len(DAQ_AUTO_REMIND_DAYS):
+        return None, "finished"
+    return max(series + DAQ_AUTO_REMIND_DAYS[n - 1] * 86400, last + DAQ_AUTO_MIN_GAP), ""
+
+
+def _daq_log_stop(s3, email, why, iso):
+    """End this person's automatic emails for good. True when saved; never raises."""
+    try:
+        log = _daq_read(s3, DAQ_ASK_LOG_KEY)
+        e = dict(log.get(email)) if isinstance(log.get(email), dict) else {}
+        e.update(stop=why, stop_at=iso)
+        log[email] = e
+        _daq_write(s3, DAQ_ASK_LOG_KEY, log)
+        return True
+    except Exception as ex:
+        print(f"access-queue: ask log stop failed ({type(ex).__name__})")
+        return False
+
+
+def _daq_log_sent(s3, email, item, iso):
+    """Count one request (called BEFORE sending, so a failed save can never repeat an email)."""
+    log = _daq_read(s3, DAQ_ASK_LOG_KEY)
+    e = _daq_log_entry(log, email, item)
+    if not e.get("count"):
+        e["series_at"] = iso
+    e.update(count=int(e.get("count") or 0) + 1, last_at=iso)
+    log[email] = e
+    _daq_write(s3, DAQ_ASK_LOG_KEY, log)
+
+
+def _daq_close_url(email):
+    """Opaque 'close my request' link: carries no address. '' without the signing secret."""
+    if not os.environ.get("MAILER_CLICK_SECRET"):
+        return ""
+    return MAILER_BASE_URL + "?view=access-close&t=" + _mailer_token(email, "access-close")
+
+
+def _daq_with_close(text, url):
+    """The request email with the close link in place of the manual opt-out line."""
+    text = text.replace("If you're no longer interested, just let me know and I'll close your request.\n\n", "")
+    return text.replace("Thanks,\nChad Gracia\n",
+                        f"No longer interested? Close your request and I won't email you about it again: {url}\n\n"
+                        "Thanks,\nChad Gracia\n")
+
+
+def _daq_live_block(pid, jwt):
+    """Live Pipeline check right before an automatic email: why not to send, or ''.
+    The hourly snapshot can lag an IQF, an approval or a bounce."""
+    cur = call_pipeline_api("GET", f"/people/{pid}.json", jwt=jwt)
+    if cur.get("status") != 200 or not isinstance(cur.get("data"), dict):
+        return "Pipeline read failed"
+    p = cur["data"]
+    levels = {str(x) for x in _cf_option_ids(p, DAQ_IL_FIELD)}
+    if levels & DAQ_IL_CLEARED or "6950562" in levels:
+        return "Investor Level already decided"
+    if _cf_option_ids(p, CF_IQF) & {OPT_IQF_YES, OPT_IQF_PENDING, OPT_IQF_UNNECESSARY}:
+        return "IQF on file"
+    if _cf_option_ids(p, CF_EMAIL_STATUS) & DAQ_EMAIL_STATUS_BAD:
+        return "email status"
+    if {str(x) for x in _cf_option_ids(p, DAQ_TRANSACTOR_FIELD)} & DAQ_BROKER_TRANSACTOR_IDS:
+        return "intermediary"
+    return ""
+
+
+def _daq_auto_ask_run(s3=None, ses=None, jwt=None, now=None, time_left=None):
+    """Send today's automatic requests. Never raises; anything unreadable = send nothing."""
+    if not DAQ_AUTO_ASK:
+        return 0
+    now = time.time() if now is None else now
+    iso = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
+    sent = 0
+    try:
+        s3 = s3 or boto3.client("s3", region_name=S3_REGION)
+        if not os.environ.get("MAILER_CLICK_SECRET"):
+            print("auto-ask: no signing secret, nothing sent")
+            return 0
+        items = _daq_read(s3, DAQ_QUEUE_KEY).get("items") or {}
+        log = _daq_read(s3, DAQ_ASK_LOG_KEY)
+        unsub = _load_unsubscribed(s3)["emails"]
+        people = _daq_people(s3)
+        if not people:
+            print("auto-ask: people index unreadable, nothing sent")
+            return 0
+        due = []
+        for email, it in items.items():
+            if not isinstance(it, dict) or it.get("accredited") == "intermediary" or email in unsub:
+                continue
+            if email.rsplit("@", 1)[-1] in ROLE_STAFF_DOMAINS | MAILER_BLOCK_DOMAINS:
+                continue
+            at, _why = _daq_auto_next(email, it, log)
+            if at is None or now < at - DAQ_AUTO_SLACK:
+                continue
+            asked = max((_daq_ts(it.get(k)) or 0) for k in ("first_at", "last_at"))
+            if not _daq_log_entry(log, email, it).get("count") and now - asked > DAQ_AUTO_MAX_AGE:
+                continue
+            pid = _daq_resolve(email, it, people)[0]
+            if _daq_person_cleared(pid, people) or _daq_is_broker(pid, people):
+                continue
+            due.append((at, email, it, pid))
+        due.sort(key=lambda d: d[0])
+        if due:
+            jwt = jwt or get_jwt()
+        for _at, email, it, pid in due[:DAQ_AUTO_MAX_PER_RUN]:
+            if time_left is not None and time_left() < 20000:
+                print("auto-ask: out of time, the rest go tomorrow")
+                break
+            pid = pid or _daq_live_person_id(email, jwt)
+            why = _daq_live_block(pid, jwt) if pid else ""
+            if why:
+                print(f"auto-ask: one skipped ({why})")
+                continue
+            r = _daq_ask(s3, ses, jwt, email, pid, it, people, iso, auto=True)
+            if DAQ_ASK_FAILED_MSG not in str(r.get("body") or ""):
+                sent += 1
+    except Exception as e:
+        print(f"auto-ask: stopped ({type(e).__name__})")
+    print(f"auto-ask: {sent} sent")
+    return sent
+
+
+def _handle_access_close(params, method, s3=None, now=None):
+    """?view=access-close&t=<token>: GET only shows the button (mail scanners open links);
+    POST ends the automatic emails and takes the request off the queue. No Pipeline write."""
+    token = str(params.get("t") or "")
+    if not re.match(r"^[0-9a-f]{24}$", token) or not os.environ.get("MAILER_CLICK_SECRET"):
+        return {"statusCode": 403, "body": "Invalid link"}
+    if method != "POST":
+        page = _weekly_unsub_page()
+        for a, b in (("<title>Weekly updates</title>", "<title>Your request</title>"),
+                     ("Unsubscribe from the weekly updates?", "Close your access request?"),
+                     ("Confirm below and we&rsquo;ll stop sending the weekly Pre-IPO Highlights email.",
+                      "Confirm below and we won&rsquo;t email you about it again."),
+                     (">Unsubscribe</button>", ">Close my request</button>")):
+            page["body"] = page["body"].replace(a, b)
+        return page
+    failed = {"statusCode": 500, "body": "Error"}        # the page's script shows its own error text
+    try:
+        s3 = s3 or boto3.client("s3", region_name=S3_REGION)
+        email = next((e for e in _daq_read(s3, DAQ_ASK_LOG_KEY)
+                      if hmac.compare_digest(_mailer_token(e, "access-close"), token)), None)
+    except Exception as e:
+        print(f"access-close: log unreadable ({type(e).__name__})")
+        return failed
+    if not email:
+        return failed
+    iso = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).isoformat(timespec="seconds")
+    if not _daq_log_stop(s3, email, "closed by them", iso):
+        return failed
+    _daq_drop_items(s3, [email], "closed by the person")
+    return _json_msg(True, DAQ_CLOSED_MSG)
+
+
+# Same list as trades' FREE_EMAIL_DOMAINS.
+DAQ_FREE_MAIL = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com",
+    "yahoo.co.uk", "ymail.com", "aol.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com",
+    "pm.me", "gmx.com", "gmx.de", "mail.com", "mail.ru", "yandex.ru", "yandex.com", "zoho.com", "fastmail.com",
+    "hushmail.com", "qq.com", "163.com", "126.com", "naver.com", "web.de", "t-online.de", "orange.fr", "free.fr",
+    "comcast.net", "verizon.net", "sbcglobal.net", "btinternet.com", "bigpond.com", "rogers.com", "shaw.ca",
+    # beyond the minimum list
+    "outlook.co.uk", "hotmail.co.uk", "hotmail.fr", "live.co.uk", "yahoo.ca", "yahoo.fr", "yahoo.de",
+    "yahoo.co.jp", "yahoo.com.au", "rocketmail.com", "gmx.net", "gmx.at", "gmx.ch", "mail.ch", "tutanota.com",
+    "tuta.io", "hey.com", "att.net", "cox.net", "charter.net", "earthlink.net", "optonline.net", "bellsouth.net",
+    "frontier.com", "libero.it", "virgilio.it", "laposte.net", "sfr.fr", "wanadoo.fr", "freenet.de", "seznam.cz",
+    "wp.pl", "o2.pl", "interia.pl", "ukr.net", "i.ua", "rambler.ru", "bk.ru", "list.ru", "inbox.ru", "sina.com",
+    "sohu.com", "yeah.net", "foxmail.com", "hanmail.net", "daum.net", "rediffmail.com", "ntlworld.com",
+    "sky.com", "talktalk.net", "virginmedia.com", "blueyonder.co.uk", "telus.net", "sympatico.ca",
+    "optusnet.com.au", "xtra.co.nz", "zoho.eu", "mailbox.org", "posteo.de", "duck.com", "aim.com"})
+
+
+def _daq_parked(email, it):
+    """Row belongs under 'Awaiting access'. A firm address that only got the automatic email
+    stays in the main list, so a fund never drops out of sight before Chad has looked."""
+    if not _daq_asked_state(it):
+        return False
+    return not (it.get("auto_asked") and email.rsplit("@", 1)[-1] not in DAQ_FREE_MAIL)
+
+
+DAQ_RUN_UTC = 3 * 3600 + 60                  # the scheduled brief starts at 03:01 UTC
+
+
+def _daq_next_label(email, it, log, now):
+    """'Next reminder 2027-01-03' / why there is none, for the queue rows."""
+    if log is None:
+        return "Automatic emails paused: log unreadable"
+    if not DAQ_AUTO_ASK:
+        return ""
+    at, why = _daq_auto_next(email, it, log)
+    if at is None:
+        return "No more automatic emails" if why else ""
+    t = max(at - DAQ_AUTO_SLACK, now)
+    run = t - t % 86400 + DAQ_RUN_UTC
+    if run <= t:
+        run += 86400
+    return "Next automatic email " + datetime.fromtimestamp(run, timezone.utc).strftime("%Y-%m-%d")
 
 
 def _daq_newsletter_confirm(pid, jwt):
@@ -7780,10 +8026,12 @@ def _daq_email_parts(text):
     return html_body, f"{body}\n\n{DAQ_SIGNATURE_TEXT}"
 
 
-def _daq_ses_send(ses, email, subject, text):
+def _daq_ses_send(ses, email, subject, text, close_url=""):
     """One SES email to `email`, same From / Reply-To / BCC as the approval email, with an
     Html part and a Text part, both carrying the signature and RMS disclosure. Raises on failure."""
     html_body, text_body = _daq_email_parts(text)
+    if close_url:
+        html_body = html_body.replace(f">{escape(close_url)}</a>", ">Close my request</a>")
     (ses or boto3.client("ses", region_name=SES_REGION)).send_email(
         Source=MAILER_FROM,
         Destination={"ToAddresses": [email], "BccAddresses": list(TO_ADDRS)},
@@ -8189,6 +8437,11 @@ def _render_access_queue_pending(s3, now, jwt):
         return f'<div style="{style}">{html}</div>' if html else ""
 
     rows, snoozed_rows, asked_rows = [], [], []
+    try:
+        ask_log = _daq_read(s3, DAQ_ASK_LOG_KEY)
+    except Exception as e:
+        print(f"access-queue: ask log unreadable ({type(e).__name__})")
+        ask_log = None
     for email in sorted(items, key=lambda e: str((items[e] or {}).get("last_at") or ""), reverse=True):
         it = items[email] if isinstance(items[email], dict) else {}
         pid, name, company, level = _daq_resolve(email, it, people)
@@ -8208,7 +8461,7 @@ def _render_access_queue_pending(s3, now, jwt):
                 f'<td style="{TD_STYLE}">{btn(email, "wake", "Wake now", "#6b7280")}'
                 f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
             continue
-        if not broker and _daq_asked_state(it):
+        if not broker and _daq_parked(email, it):
             form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
                                              str(it.get("last_name") or "").strip()) if x)
             aname = escape(_daq_real_name(name) or form_name or "(no name)")
@@ -8227,10 +8480,12 @@ def _render_access_queue_pending(s3, now, jwt):
             asked_rows.append(
                 f'<tr><td style="{cell}">{aname}</td><td style="{cell}">{escape(email)}</td>'
                 f'<td class="daq-asked" style="{cell}">Emailed {asked}'
-                + (f' ({times} times)' if times > 1 else '') + '</td>'
+                + (f' ({times} times)' if times > 1 else '')
+                + line(escape(_daq_next_label(email, it, ask_log, now))) + '</td>'
                 f'<td style="{TD_STYLE}">' + remind
                 + (btn(email, "approve", "Approve", "#15803d") if pid else "")
-                + f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
+                + f'{btn(email, "decline", "Decline", "#b91c1c")}'
+                + f'{btn(email, "replied", "They replied", "#6b7280")}</td></tr>')
             continue
         when = str(it.get("last_at") or it.get("first_at") or "")[:10]
         form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
@@ -8254,6 +8509,12 @@ def _render_access_queue_pending(s3, now, jwt):
                      f'style="{LINK_STYLE_500}">From {escape(src)}</a>') if src.startswith("/") else ""
         requested = (line(escape(when), "white-space:nowrap;")
                      + line("Back from snooze" if snooze == "back" else "") + line(from_html))
+        if not broker:
+            if _daq_ts(it.get("replied_at")) is not None:
+                requested += line("They replied")
+            elif _daq_asked_state(it):
+                requested += line("Emailed " + escape(str(it.get("asked_at"))[:10]))
+            requested += line(escape(_daq_next_label(email, it, ask_log, now)))
         if broker:
             subj, body = _daq_invite_text(_daq_invite_first(pid, it, people))
             bell = (f'<button type="button" class="daq-bell" title="Invite to the Partner Desk" '
@@ -8263,7 +8524,8 @@ def _render_access_queue_pending(s3, now, jwt):
                     'border-radius:4px;cursor:pointer;margin:0 4px 0 0">&#128276;</button>')
             buttons = bell + btn(email, "remove", "Remove", "#6b7280")
         else:
-            asubj, abody = _daq_ask_text(_daq_invite_first(pid, it, people))
+            asubj, abody = (_daq_remind_text if _daq_asked_state(it) else _daq_ask_text)(
+                _daq_invite_first(pid, it, people))
             ask_bell = (f'<button type="button" class="daq-bell" data-act="ask" '
                         f'data-title="Ask for more information" title="Ask for more information" '
                         f'aria-label="Ask for more information" data-email="{escape(email, quote=True)}" '
@@ -8279,8 +8541,8 @@ def _render_access_queue_pending(s3, now, jwt):
             f'<td style="{TD_STYLE}">{buttons}</td></tr>')
     head = "".join(f'<th style="text-align:left;padding:6px 8px;font-size:12px;color:#6b7280">{h}</th>'
                    for h in ("Person", "Status", "Details", "Requested", ""))
-    cols = "".join(f'<col style="width:{w}">' for w in ("26%", "16%", "14%", "13%", "31%"))
-    sub_cols = "<colgroup>" + "".join(f'<col style="width:{w}">' for w in ("22%", "30%", "17%", "31%")) + "</colgroup>"
+    cols = "".join(f'<col style="width:{w}">' for w in ("25%", "15%", "13%", "16%", "31%"))
+    sub_cols = "<colgroup>" + "".join(f'<col style="width:{w}">' for w in ("18%", "27%", "19%", "36%")) + "</colgroup>"
     snoozed_html = ""
     if snoozed_rows:
         snoozed_html = (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
@@ -8293,12 +8555,11 @@ def _render_access_queue_pending(s3, now, jwt):
     return (f'<div id="access-queue" data-owner="chad" style="border:1px solid #e5e7eb;border-radius:8px;'
             f'padding:16px 18px;margin:0 0 16px 0;background:#ffffff">'
             f'<h2 style="{H2_STYLE}">Deal access queue ({len(rows)})</h2>'
-            '<p style="margin:0 0 8px;font-size:13px;color:#6b7280">Approve sets Investor Level to '
-            'Substantive, unlocks deal terms within a minute and emails the person a link back to the deal. '
-            'Decline sets Hold and sends nothing. Snooze hides the request for 30 days and sends nothing; '
-            'it comes back sooner if they ask again. The bell emails them for their LinkedIn, accreditation '
-            'details or the IQF, sets Weekly Newsletter to Confirm if blank, and parks them under '
-            '"Awaiting access" until they submit details or ask again. The bell there sends a reminder.</p>'
+            '<p style="margin:0 0 8px;font-size:13px;color:#6b7280">Approve unlocks deal terms and emails the '
+            'person a link. Decline sets Hold; Snooze hides the request for 30 days; neither sends anything. '
+            'The bell asks for their LinkedIn or the IQF. If you do nothing, that email goes out by itself '
+            'after a day, with reminders 3, 7 and 21 days later. Approve, Decline, Snooze or '
+            '"They replied" stops them.</p>'
             f'<table style="{TABLE_STYLE}"><colgroup>{cols}</colgroup><tr>{head}</tr>{"".join(rows)}</table>'
             + snoozed_html + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows + asked_rows) else "") + '</div>')
 
@@ -8412,18 +8673,34 @@ def _daq_invite(s3, ses, email, pid, item, people, iso):
     return _daq_page(DAQ_INVITE_SENT_MSG)
 
 
-def _daq_ask(s3, ses, jwt, email, pid, item, people, iso):
+def _daq_ask(s3, ses, jwt, email, pid, item, people, iso, auto=False):
     """Email one investor row asking for more information, set Weekly Newsletter to Confirm
     when blank, then park the item (asked_at). No Investor Level change, never 'declined'."""
     if (isinstance(item, dict) and item.get("accredited") == "intermediary") or _daq_is_broker(pid, people):
         return _daq_page(DAQ_ASK_REFUSED_MSG)
+    # Automatic: decided by the count (the item may have been rewritten by a new request).
     reminder = _daq_asked_state(item)
     if reminder and _daq_ts(iso) - _daq_ts(item.get("asked_at")) < DAQ_REMIND_GAP:
         return _daq_page(f"Already asked on {str(item.get('asked_at'))[:10]}. You can remind them again tomorrow.")
     first = _daq_invite_first(pid, item, people)
+    close_url = ""
+    if auto:
+        try:
+            reminder = bool(_daq_log_entry(_daq_read(s3, DAQ_ASK_LOG_KEY), email, item).get("count"))
+        except Exception as e:
+            print(f"access-queue: ask log unreadable ({type(e).__name__})")
+            return _daq_page(DAQ_ASK_FAILED_MSG)
+        close_url = _daq_close_url(email)
     subject, text = _daq_remind_text(first) if reminder else _daq_ask_text(first)
+    if close_url:
+        text = _daq_with_close(text, close_url)
     try:
-        _daq_ses_send(ses, email, subject, text)
+        _daq_log_sent(s3, email, item, iso)
+    except Exception as e:
+        print(f"access-queue: ask log save failed ({type(e).__name__})")
+        return _daq_page(DAQ_ASK_FAILED_MSG)
+    try:
+        _daq_ses_send(ses, email, subject, text, close_url)
     except Exception as e:
         print(f"access-queue: ask email failed ({type(e).__name__})")
         return _daq_page(DAQ_ASK_FAILED_MSG)
@@ -8434,7 +8711,8 @@ def _daq_ask(s3, ses, jwt, email, pid, item, people, iso):
         q = _daq_read(s3, DAQ_QUEUE_KEY)
         qi = q.get("items") if isinstance(q.get("items"), dict) else {}
         cur = dict(qi.get(email)) if isinstance(qi.get(email), dict) else dict(item or {}, email=email)
-        cur.update(asked_count=_daq_ask_count(cur) + 1, asked_at=iso, asked_newsletter=newsletter)
+        cur.update(asked_count=_daq_ask_count(cur) + 1, asked_at=iso, asked_newsletter=newsletter,
+                   auto_asked=auto)
         cur.pop("snoozed_until", None)
         cur.pop("snoozed_at", None)
         qi[email] = cur
@@ -8570,7 +8848,7 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
     email = (f.get("email") or "").strip().lower()
     if act == "auto_approve":
         return _daq_auto_approve(f, s3, jwt, time.time() if now is None else now, ses)
-    if act not in ("approve", "decline", "remove", "invite", "snooze", "wake", "ask") or not email:
+    if act not in ("approve", "decline", "remove", "invite", "snooze", "wake", "ask", "replied") or not email:
         return _daq_page("Nothing changed: unknown request.")
     now = time.time() if now is None else now
     iso = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
@@ -8600,13 +8878,18 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
                                                "Cache-Control": "no-store"}, "body": ""}
     if email not in items:
         return _daq_page("Nothing changed: that entry is no longer in the queue.")
-    if act in ("snooze", "wake"):
+    if act in ("snooze", "replied") and not _daq_log_stop(
+            s3, email, "snoozed" if act == "snooze" else "replied", iso):
+        return _daq_page("Nothing changed: the automatic emails could not be stopped. Please try again.")
+    if act in ("snooze", "wake", "replied"):
         # Queue-only: no Pipeline write, no email, never 'declined'.
         it = dict(items[email]) if isinstance(items[email], dict) else {"email": email}
         if act == "snooze":
             it["snoozed_until"] = datetime.fromtimestamp(now + DAQ_SNOOZE_DAYS * 86400,
                                                          timezone.utc).isoformat(timespec="seconds")
             it["snoozed_at"] = iso
+        elif act == "replied":
+            it["replied_at"] = iso
         else:
             it.pop("snoozed_until", None)
             it.pop("snoozed_at", None)
@@ -8658,6 +8941,7 @@ def _handle_access_queue_post(event, s3=None, jwt=None, now=None, ses=None):
         return _daq_page(f"Pipeline was updated, but the queue could not be saved ({type(e).__name__}). "
                          "Try again; the Pipeline value is already set.")
     print(f"access-queue: {act}d one entry")
+    _daq_log_stop(s3, email, "approved" if act == "approve" else "declined", iso)
     if act == "approve":
         first = str(item.get("first_name") or "").strip()
         if not first:
@@ -8787,6 +9071,8 @@ def handle_http_request(event):
         return _handle_weekly_unsub(params, _method, _meta)
     if isinstance(params, dict) and params.get("view") == "pd-event":
         return _handle_pd_event(event, _method, _meta)
+    if isinstance(params, dict) and params.get("view") == "access-close":
+        return _handle_access_close(params, _method)
     if isinstance(params, dict) and params.get("view") == "access-approve":
         return _handle_access_approve(event, params, _method)
     key = params.get("key") if isinstance(params, dict) else None
@@ -8961,7 +9247,10 @@ def lambda_handler(event, context):
         },
     )
 
-    build_partner_desk_access(boto3.client("s3", region_name=S3_REGION))
+    try:
+        build_partner_desk_access(boto3.client("s3", region_name=S3_REGION))
+    finally:
+        _daq_auto_ask_run(time_left=getattr(context, "get_remaining_time_in_millis", None))
 
     return {
         "statusCode": 200,
