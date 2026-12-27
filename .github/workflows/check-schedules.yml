@@ -1,0 +1,23 @@
+# Read-only: prints only the last-modified time of files the scheduled jobs write. No contents.
+name: Check schedules
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-schedules.yml']
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::271378210266:role/github-actions-deploy
+          aws-region: us-east-1
+      - run: |
+          date -u
+          for k in partner-desk/access.json restricted-issuers.json deal-gate/ask-log.json; do
+            echo "$k $(aws s3api head-object --bucket full-pipeline-cache --key "$k" --query LastModified --output text 2>&1 | tail -1)"
+          done
