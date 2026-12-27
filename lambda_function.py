@@ -7669,6 +7669,31 @@ def _daq_ask_text(first):
         "Thanks,\nChad Gracia\n")
 
 
+# Bell on rows already asked: a follow-up, at most one per DAQ_REMIND_GAP (stops double clicks).
+DAQ_REMIND_GAP = 20 * 3600
+
+
+def _daq_remind_text(first):
+    """(subject, body) of the follow-up to someone already asked: the pop-up shows exactly this."""
+    hello = f"Hi {first}," if first else "Hello,"
+    return DAQ_ASK_SUBJECT, (
+        f"{hello}\n\nFollowing up on your request for access to our deal terms. I still need one of these "
+        "before I can open them up:\n\n"
+        "- A link to your LinkedIn profile (just reply with it)\n"
+        f"- Or the Investor Qualification Form: {IQF_URL_NATURAL}\n\n"
+        f"If you invest through a company or fund, please use this version of the form instead: {IQF_URL_ENTITY}\n\n"
+        "If you're no longer interested, just let me know and I'll close your request.\n\n"
+        "Thanks,\nChad Gracia\n")
+
+
+def _daq_ask_count(it):
+    """How many times this item has been emailed for more information."""
+    try:
+        return max(int(it.get("asked_count") or 0), 1 if it.get("asked_at") else 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 def _daq_asked_state(it):
     """True while an 'asked for more info' item is parked: asked_at is set and the person
     has not asked again or sent details since (last_at / details_at not newer)."""
@@ -8180,7 +8205,7 @@ def _render_access_queue_pending(s3, now, jwt):
             snoozed_rows.append(
                 f'<tr><td style="{cell}">{sname}</td><td style="{cell}">{escape(email)}</td>'
                 f'<td style="{cell} white-space:nowrap;">Wakes {wakes}</td>'
-                f'<td style="{TD_STYLE} white-space:nowrap;">{btn(email, "wake", "Wake now", "#6b7280")}'
+                f'<td style="{TD_STYLE}">{btn(email, "wake", "Wake now", "#6b7280")}'
                 f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
             continue
         if not broker and _daq_asked_state(it):
@@ -8191,10 +8216,19 @@ def _render_access_queue_pending(s3, now, jwt):
                 aname = (f'<a href="https://app.pipelinecrm.com/people/{escape(pid)}" target="_blank" '
                          f'rel="noopener" style="{LINK_STYLE_500}">{aname}</a>')
             asked = escape(str(it.get("asked_at") or "")[:10])
+            times = _daq_ask_count(it)
+            rsubj, rbody = _daq_remind_text(_daq_invite_first(pid, it, people))
+            remind = (f'<button type="button" class="daq-bell" data-act="ask" data-keep="1" '
+                      f'data-title="Send a reminder" title="Remind: LinkedIn or IQF" '
+                      f'aria-label="Send a reminder" data-email="{escape(email, quote=True)}" '
+                      f'data-subject="{escape(rsubj, quote=True)}" data-body="{escape(rbody, quote=True)}" '
+                      'style="padding:4px 8px;font-size:13px;border:1px solid #6b7280;background:#fff;'
+                      'border-radius:4px;cursor:pointer;margin:0 4px 0 0">&#128276;</button>')
             asked_rows.append(
                 f'<tr><td style="{cell}">{aname}</td><td style="{cell}">{escape(email)}</td>'
-                f'<td style="{cell} white-space:nowrap;">Asked {asked}</td>'
-                f'<td style="{TD_STYLE} white-space:nowrap;">'
+                f'<td class="daq-asked" style="{cell}">Emailed {asked}'
+                + (f' ({times} times)' if times > 1 else '') + '</td>'
+                f'<td style="{TD_STYLE}">' + remind
                 + (btn(email, "approve", "Approve", "#15803d") if pid else "")
                 + f'{btn(email, "decline", "Decline", "#b91c1c")}</td></tr>')
             continue
@@ -8238,23 +8272,24 @@ def _render_access_queue_pending(s3, now, jwt):
                         'border-radius:4px;cursor:pointer;margin:0 4px 0 0">&#128276;</button>')
             buttons = (ask_bell + (btn(email, "approve", "Approve", "#15803d") if pid else "")
                        + btn(email, "decline", "Decline", "#b91c1c")
-                       + btn(email, "snooze", "Snooze 30d", "#6b7280"))
+                       + btn(email, "snooze", "Snooze", "#6b7280"))
         rows.append(
             f'<tr><td style="{cell}">{person}</td><td style="{cell}">{status}</td>'
             f'<td style="{cell}">{details}</td><td style="{cell}">{requested}</td>'
-            f'<td style="{TD_STYLE} white-space:nowrap;">{buttons}</td></tr>')
+            f'<td style="{TD_STYLE}">{buttons}</td></tr>')
     head = "".join(f'<th style="text-align:left;padding:6px 8px;font-size:12px;color:#6b7280">{h}</th>'
                    for h in ("Person", "Status", "Details", "Requested", ""))
-    cols = "".join(f'<col style="width:{w}">' for w in ("31%", "19%", "18%", "14%", "18%"))
+    cols = "".join(f'<col style="width:{w}">' for w in ("26%", "16%", "14%", "13%", "31%"))
+    sub_cols = "<colgroup>" + "".join(f'<col style="width:{w}">' for w in ("22%", "30%", "17%", "31%")) + "</colgroup>"
     snoozed_html = ""
     if snoozed_rows:
         snoozed_html = (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
                         f'color:#6b7280">Snoozed ({len(snoozed_rows)})</summary>'
-                        f'<table style="{TABLE_STYLE}">{"".join(snoozed_rows)}</table></details>')
+                        f'<table style="{TABLE_STYLE}">{sub_cols}{"".join(snoozed_rows)}</table></details>')
     if asked_rows:
         snoozed_html += (f'<details style="margin:10px 0 0"><summary style="cursor:pointer;font-size:13px;'
-                         f'color:#6b7280">Asked for more info ({len(asked_rows)})</summary>'
-                         f'<table style="{TABLE_STYLE}">{"".join(asked_rows)}</table></details>')
+                         f'color:#6b7280">Awaiting access: asked for LinkedIn or IQF ({len(asked_rows)})</summary>'
+                         f'<table style="{TABLE_STYLE}">{sub_cols}{"".join(asked_rows)}</table></details>')
     return (f'<div id="access-queue" data-owner="chad" style="border:1px solid #e5e7eb;border-radius:8px;'
             f'padding:16px 18px;margin:0 0 16px 0;background:#ffffff">'
             f'<h2 style="{H2_STYLE}">Deal access queue ({len(rows)})</h2>'
@@ -8263,9 +8298,9 @@ def _render_access_queue_pending(s3, now, jwt):
             'Decline sets Hold and sends nothing. Snooze hides the request for 30 days and sends nothing; '
             'it comes back sooner if they ask again. The bell emails them for their LinkedIn, accreditation '
             'details or the IQF, sets Weekly Newsletter to Confirm if blank, and parks them under '
-            '"Asked for more info" until they write back or ask again.</p>'
+            '"Awaiting access" until they submit details or ask again. The bell there sends a reminder.</p>'
             f'<table style="{TABLE_STYLE}"><colgroup>{cols}</colgroup><tr>{head}</tr>{"".join(rows)}</table>'
-            + snoozed_html + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows) else "") + '</div>')
+            + snoozed_html + (_daq_invite_modal(action) if 'class="daq-bell"' in "".join(rows + asked_rows) else "") + '</div>')
 
 
 # In-page pop-up for the Partner Desk invitation (never alert/confirm/prompt).
@@ -8273,12 +8308,12 @@ def _render_access_queue_pending(s3, now, jwt):
 DAQ_INVITE_SCRIPT = """<script>(function(){
 var m=document.getElementById('daq-invite-modal');if(!m)return;
 var f=document.getElementById('daq-invite-form'),send=document.getElementById('daq-invite-send'),
-cancel=document.getElementById('daq-invite-cancel'),st=document.getElementById('daq-invite-status'),row=null,busy=false;
+cancel=document.getElementById('daq-invite-cancel'),st=document.getElementById('daq-invite-status'),row=null,busy=false,keep=false;
 function close(){if(busy)return;m.style.display='none';}
 function reset(){st.style.display='none';st.textContent='';send.style.display='';send.disabled=false;
 send.textContent='Send';cancel.textContent='Cancel';}
 document.querySelectorAll('.daq-bell').forEach(function(b){b.addEventListener('click',function(){
-reset();row=b.closest('tr');
+reset();row=b.closest('tr');keep=b.getAttribute('data-keep')==='1';
 document.getElementById('daq-invite-to').textContent=b.getAttribute('data-email');
 document.getElementById('daq-invite-subject').textContent=b.getAttribute('data-subject');
 document.getElementById('daq-invite-body').textContent=b.getAttribute('data-body');
@@ -8287,7 +8322,8 @@ document.getElementById('daq-invite-act').value=b.getAttribute('data-act')||'inv
 document.getElementById('daq-invite-title').textContent=b.getAttribute('data-title')||'Invite to the Partner Desk';
 m.style.display='flex';});});
 function finish(msg){busy=false;var ok=msg===null||(/sent/i.test(msg)&&!/could not be sent|Nothing changed/i.test(msg));
-if(ok&&row){row.style.display='none';}
+if(ok&&row){if(keep){var c=row.querySelector('.daq-asked'),k=row.querySelector('.daq-bell');
+if(c)c.textContent='Reminded just now';if(k){k.disabled=true;k.style.opacity='.4';}}else{row.style.display='none';}}
 if(msg===null){m.style.display='none';return;}
 st.textContent=msg;st.style.display='block';send.style.display='none';cancel.textContent='Close';}
 f.addEventListener('submit',function(e){if(!window.fetch)return;e.preventDefault();if(busy)return;
@@ -8381,9 +8417,11 @@ def _daq_ask(s3, ses, jwt, email, pid, item, people, iso):
     when blank, then park the item (asked_at). No Investor Level change, never 'declined'."""
     if (isinstance(item, dict) and item.get("accredited") == "intermediary") or _daq_is_broker(pid, people):
         return _daq_page(DAQ_ASK_REFUSED_MSG)
-    if _daq_asked_state(item):
-        return _daq_page(f"Already asked on {str(item.get('asked_at'))[:10]}.")
-    subject, text = _daq_ask_text(_daq_invite_first(pid, item, people))
+    reminder = _daq_asked_state(item)
+    if reminder and _daq_ts(iso) - _daq_ts(item.get("asked_at")) < DAQ_REMIND_GAP:
+        return _daq_page(f"Already asked on {str(item.get('asked_at'))[:10]}. You can remind them again tomorrow.")
+    first = _daq_invite_first(pid, item, people)
+    subject, text = _daq_remind_text(first) if reminder else _daq_ask_text(first)
     try:
         _daq_ses_send(ses, email, subject, text)
     except Exception as e:
@@ -8396,7 +8434,7 @@ def _daq_ask(s3, ses, jwt, email, pid, item, people, iso):
         q = _daq_read(s3, DAQ_QUEUE_KEY)
         qi = q.get("items") if isinstance(q.get("items"), dict) else {}
         cur = dict(qi.get(email)) if isinstance(qi.get(email), dict) else dict(item or {}, email=email)
-        cur.update(asked_at=iso, asked_newsletter=newsletter)
+        cur.update(asked_count=_daq_ask_count(cur) + 1, asked_at=iso, asked_newsletter=newsletter)
         cur.pop("snoozed_until", None)
         cur.pop("snoozed_at", None)
         qi[email] = cur

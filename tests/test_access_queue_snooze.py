@@ -74,7 +74,7 @@ class Snooze(unittest.TestCase):
         self.assertIn("Wakes " + iso(NOW + 29 * DAY)[:10], snoozed)
         self.assertIn('value="wake"', snoozed)
         self.assertIn('value="decline"', snoozed)
-        self.assertIn("Snooze 30d", main)
+        self.assertIn(">Snooze<", main)
         self.assertIn("#6b7280", main)
         self.assertIn("Snooze hides the request for 30 days and sends nothing; it comes back sooner "
                       "if they ask again.", html)

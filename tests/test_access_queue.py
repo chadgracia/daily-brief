@@ -949,7 +949,7 @@ class AskForMoreInfo(unittest.TestCase):
         self.assertNotIn("hal@z.com", self.q(s3)["declined"])
         html = lf._render_access_queue_section(s3, now=NOW, jwt="jwt")
         self.assertIn("Deal access queue (2)", html)
-        self.assertIn("Asked for more info (1)", html)
+        self.assertIn("Awaiting access: asked for LinkedIn or IQF (1)", html)
 
     def test_existing_newsletter_left_alone(self):
         for val in (6613674, 6546189, 6582981):
@@ -1022,3 +1022,38 @@ class SameTabForms(unittest.TestCase):
         self.assertIn('id="daq-invite-status"', html)
         for bad in ("alert(", "confirm(", "prompt("):
             self.assertNotIn(bad, html)
+
+
+class RemindBell(unittest.TestCase):
+    """Bell on rows already asked for more information."""
+    def setUp(self):
+        lf._daq_slim_cache.update({"etag": None, "checked_at": 0.0, "by_email": None, "by_id": None})
+        p = mock.patch("builtins.print"); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ, {"BRIEF_PAGE_KEY": KEY}); p.start(); self.addCleanup(p.stop)
+
+    def asked(self, hours):
+        at = datetime.fromtimestamp(NOW - hours * 3600, timezone.utc).isoformat()
+        it = dict(QUEUE["items"]["hal@z.com"], first_at="2029-01-01T00:00:00+00:00",
+                  last_at="2029-01-01T00:00:00+00:00", asked_at=at)
+        return store({"items": {"hal@z.com": it}, "declined": {}})
+
+    def test_bell_and_popup_shown_when_only_asked_rows(self):
+        html = lf._render_access_queue_section(self.asked(48), now=NOW, jwt="jwt")
+        self.assertIn("Deal access queue (0)", html)
+        self.assertEqual(html.count('class="daq-bell"'), 1)
+        self.assertIn('data-keep="1"', html)
+        self.assertIn('id="daq-invite-modal"', html)
+
+    def test_reminder_sends_and_counts(self):
+        s3, ses = self.asked(48), SES()
+        post(s3, "ask", "hal@z.com", Api(), ses=ses)
+        self.assertEqual(len(ses.sent), 1)
+        text = ses.sent[0]["Message"]["Body"]["Text"]["Data"]
+        self.assertIn("Following up", text)
+        self.assertIn(lf.IQF_URL_NATURAL, text)
+        it = json.loads(s3.objects[(B, Q)])["items"]["hal@z.com"]
+        self.assertEqual(it["asked_count"], 2)
+        self.assertTrue(lf._daq_asked_state(it))
+        ses2 = SES()
+        self.assertIn("Already asked", post(s3, "ask", "hal@z.com", Api(), ses=ses2)["body"])
+        self.assertEqual(ses2.sent, [])
