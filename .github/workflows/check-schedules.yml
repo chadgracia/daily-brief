@@ -18,6 +18,6 @@ jobs:
           aws-region: us-east-1
       - run: |
           date -u
-          for k in partner-desk/access.json restricted-issuers.json deal-gate/ask-log.json; do
+          for k in partner-desk/access.json restricted-issuers.json deal-gate/ask-log.json syndicate-dash/people-slim.json syndicate-dash/interest-activity-report.json people.json; do
             echo "$k $(aws s3api list-objects-v2 --bucket full-pipeline-cache --prefix "$k" --max-items 1 --query "Contents[0].LastModified" --output text 2>&1 | head -1)"
           done
