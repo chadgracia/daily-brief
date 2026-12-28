@@ -77,6 +77,28 @@ class Handler(unittest.TestCase):
         self.assertEqual(s3.puts, [])
         self.assertEqual(calls, [])
         self.assertIn("looked automated", ses.sent[-1]["Message"]["Body"]["Text"]["Data"])
+        self.assertNotIn("re unsubscribed", json.loads(res["body"])["message"])   # never claim it worked
+
+    def test_popup_confirm_counts_on_any_network(self):
+        res, s3, ses, calls = self._run({**_params(), "confirm": "yes"}, "POST", verdict="scanner")
+        self.assertTrue(json.loads(res["body"])["ok"])
+        self.assertIn("42", json.loads(s3.objects[KEY])["pids"])
+        self.assertTrue(any(c[0] == "PUT" for c in calls))
+
+    def test_confirm_on_get_never_writes(self):
+        res, s3, ses, calls = self._run({**_params(), "confirm": "yes"}, "GET")
+        self.assertEqual((s3.puts, ses.sent, calls), ([], [], []))
+
+    def test_confirm_needs_a_valid_token(self):
+        res, s3, _ses, calls = self._run({**_params(token="nope"), "confirm": "yes"}, "POST")
+        self.assertEqual((res["statusCode"], s3.puts, calls), (403, [], []))
+
+    def test_page_has_popup_and_only_real_presses_post(self):
+        b = lf._weekly_unsub_page()["body"]
+        self.assertIn("Yes, confirm", b)
+        self.assertEqual(b.count("if(!e.isTrusted)return;"), 2)
+        self.assertEqual(b.count("fetch("), 1)
+        self.assertLess(b.index('$("yes").addEventListener'), b.index("fetch("))
 
     def test_keeps_existing_entries(self):
         s3 = FakeS3({KEY: json.dumps({"pids": {"7": {}}, "emails": {"z@z.com": "7"}}).encode()})

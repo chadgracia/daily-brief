@@ -4547,7 +4547,11 @@ def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, 
 
 # ── Weekly mailer unsubscribe ────────────────────────────────────────────────
 # Footer link -> GET shows a confirm page (never writes; scanners prefetch links) ->
-# the button POSTs -> token + _classify_click -> the person goes on the S3
+# the button opens a pop-up -> "Yes, confirm" there POSTs with &confirm=yes (real,
+# trusted presses only) -> that ALWAYS counts, whatever network it came from
+# (Dec 28 2026: iCloud Private Relay, Cloudflare WARP and Starlink users were told
+# "You're unsubscribed" while the data-center check dropped the request). A POST
+# without the pop-up's confirm still needs _classify_click == human -> the person goes on the S3
 # suppression list FIRST (this is what keeps them off every bulk list send), then
 # Pipeline Weekly Newsletter -> Unsubscribed, a Pipeline note and an email to Chad.
 WEEKLY_UNSUB_KEY = "mailer-unsubscribed.json"   # {"pids": {pid: {...}}, "emails": {email: pid}}
@@ -4596,15 +4600,30 @@ def _row_unsubscribed(row, unsub):
 
 
 _UNSUB_SCRIPT = (
-    '<script>document.getElementById("go").addEventListener("click",function(){'
-    'var b=document.getElementById("go");b.disabled=true;b.textContent="One moment\\u2026";'
-    'fetch(window.location.href,{method:"POST"})'
+    '<div id="ask" role="dialog" aria-modal="true" aria-labelledby="askt" style="display:none;position:fixed;'
+    'inset:0;background:rgba(17,24,39,.55);align-items:center;justify-content:center;padding:24px;">'
+    '<div style="background:#ffffff;border-radius:12px;max-width:380px;padding:28px 24px;">'
+    '<h2 id="askt" style="font-size:19px;margin:0 0 18px 0;">Are you sure?</h2>'
+    '<button type="button" id="yes" style="background:#3d5a73;color:#ffffff;font-size:15px;font-weight:600;'
+    'padding:12px 22px;border:none;border-radius:6px;cursor:pointer;font-family:inherit;margin:0 8px 8px 0;">'
+    'Yes, confirm</button>'
+    '<button type="button" id="no" style="background:#ffffff;color:#374151;font-size:15px;font-weight:600;'
+    'padding:11px 22px;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;font-family:inherit;">'
+    'Cancel</button></div></div>'
+    '<script>(function(){var $=function(i){return document.getElementById(i);},b=$("go"),ask=$("ask");'
+    'function close(){ask.style.display="none";b.focus();}'
+    'b.addEventListener("click",function(e){if(!e.isTrusted)return;ask.style.display="flex";$("yes").focus();});'
+    '$("no").addEventListener("click",close);'
+    'document.addEventListener("keydown",function(e){if(e.key==="Escape"&&ask.style.display==="flex")close();});'
+    '$("yes").addEventListener("click",function(e){if(!e.isTrusted)return;ask.style.display="none";'
+    'b.disabled=true;b.textContent="One moment\\u2026";'
+    'fetch(window.location.href.split("#")[0]+"&confirm=yes",{method:"POST"})'
     ".then(function(r){return r.json();})"
-    '.then(function(j){document.getElementById("msg").innerHTML=j.message||"Done.";'
-    'document.getElementById("sub").style.display="none";b.style.display="none";})'
-    '.catch(function(){document.getElementById("msg").innerHTML='
+    '.then(function(j){$("msg").innerHTML=j.message||"Done.";'
+    '$("sub").style.display="none";b.style.display="none";})'
+    '.catch(function(){$("msg").innerHTML='
     '"Something went wrong &mdash; please reply to any of our emails and we&rsquo;ll remove you.";'
-    'b.style.display="none";});});</script>'
+    'b.style.display="none";});});})();</script>'
 )
 
 
@@ -4658,13 +4677,16 @@ def _handle_weekly_unsub(params, method="GET", meta=None):
 
     try:
         s3 = boto3.client("s3", region_name=S3_REGION)
-        if _classify_click(s3, meta, pid) != "human":
+        verdict = _classify_click(s3, meta, pid)      # always logged
+        if verdict != "human" and params.get("confirm") != "yes":
             _tell_chad("Weekly unsubscribe: check person " + str(pid),
                        "Someone pressed Unsubscribe on the weekly mailer for person " + str(pid)
-                       + ", but the click looked automated, so nothing was changed.\n"
+                       + ", but without confirming in the pop-up, and the click looked automated, "
+                         "so nothing was changed.\n"
                        "If this is a real request, set Weekly Newsletter to Unsubscribed by hand.\n\n"
                        "Person: " + person_url + "\n")
-            return done
+            return _json_msg(False, "We couldn&rsquo;t confirm that. Please reply to any of our "
+                                    "emails and we&rsquo;ll remove you.")
         who, who_email, jwt = "Person " + str(pid), "", None
         try:
             jwt = get_jwt()
