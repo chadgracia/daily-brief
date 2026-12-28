@@ -16,6 +16,11 @@
 - `?view=access-close&t=` = the "Close my request" link: GET shows a button, only POST closes. No address in the URL, no Pipeline write.
 - Automatically emailed firm addresses stay in the main list; free-mail ones are parked (`_daq_parked`). Tests: `tests/test_auto_ask.py`.
 
+## Mailer clicks: sellers checking prices are not buyers (Chad, Dec 28 2026)
+- `_click_seller_reason(s3, person, co_name)` runs before any click writes a Buy Interest. Not recorded when the person sells that company (Sell Interest, own Sell deal at any stage, a colleague's live Sell deal) or only sells (IQF Unnecessary, or Sell deals with no Buy deal and no Buy Interest anywhere). Their own Buy deal in the company always wins. A Holding alone does not block (investors add to positions). deals.json unreadable = not recorded.
+- The weekly's company link ("N Buyers - Make an offer") is the sellers' button: it NEVER writes a Buy Interest. The news mailer's `&m=1` info request still can.
+- Chad still gets the alert, tagged "[Seller]". An existing Buy Interest is never removed by a click. Tests: `tests/test_click_seller.py`.
+
 ## Restricted issuers refresh
 - `refresh_restricted` rebuilds `restricted-issuers.json` in the daily brief run (~5am Kyiv) and before every bulk send (Chad, Dec 27 2026: daily is fine, no hourly schedule; `{"action": "build_restricted"}` still works by hand). Chad is emailed when a company is added or removed, or when the daily refresh fails.
 - Mailers: `_is_no_solicit` covers the GC list and the restricted list (composer, weekly, news, clicks). `_restricted_send_gate` re-reads the flags before every bulk send and refuses the send if they can't be checked.

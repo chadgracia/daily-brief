@@ -176,7 +176,8 @@ class ReferralLock(unittest.TestCase):
 
 class ReferralLockCo(unittest.TestCase):
     def _post(self, pd):
-        s3 = FakeS3({("pipeline-token", "agent-data.json"): json.dumps(AGENT_DATA).encode()})
+        s3 = FakeS3({("pipeline-token", "agent-data.json"): json.dumps(AGENT_DATA).encode(),
+                     ("full-pipeline-cache", "deals.json"): b'{"deals": []}'})
         ses = FakeSES()
         person = {"id": 42, "first_name": "A", "last_name": "B", "email": "a@b.com",
                   "custom_fields": {PD: [pd]} if pd else {}}
@@ -186,7 +187,7 @@ class ReferralLockCo(unittest.TestCase):
             calls.append((method, endpoint))
             return {"status": 200, "data": person}
 
-        params = {"pid": "42", "co": "SpaceX", "t": lf._mailer_token("42", "c:SpaceX")}
+        params = {"pid": "42", "co": "SpaceX", "m": "1", "t": lf._mailer_token("42", "c:SpaceX")}
         with mock.patch.object(lf.boto3, "client", side_effect=lambda svc, **k: ses if svc == "ses" else s3), \
                 mock.patch.object(lf, "call_pipeline_api", side_effect=api), \
                 mock.patch.object(lf, "get_jwt", return_value="j"), \

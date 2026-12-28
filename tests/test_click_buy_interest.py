@@ -98,6 +98,12 @@ class NewsDealClick(_Base, unittest.TestCase):
 class CompanyClick(_Base, unittest.TestCase):
     ok_status = 200
 
+    def test_investor_preserves_existing(self):
+        # "N Buyers - Make an offer" is a seller's button: never a Buy Interest.
+        res, puts, ses = self._click({"status": 200, "data": _person({TT: [6484811], BUY: [102, 555]})})
+        self.assertEqual(puts, [])
+        self.assertIn("Buy Interest NOT added", ses.sent[0]["Message"]["Body"]["Text"]["Data"])
+
     def handler(self):
         return lf._handle_mailer_click_co({"pid": "42", "co": "SpaceX",
                                            "t": lf._mailer_token("42", "c:SpaceX")}, "POST", {})

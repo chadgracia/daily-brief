@@ -5222,6 +5222,60 @@ def _mailer_click_url_co(person_id, co_name):
     )
 
 
+def _click_co_key(name):
+    return _norm_company(_co_lookup_name(name)).rstrip("$#")
+
+
+def _click_seller_reason(s3, person, co_name):
+    """Why a mailer click by this person is a seller checking prices, or "" when it may
+    count as buyer interest (Chad, Dec 28 2026). In order:
+      - a Buy deal of their own in this company -> "" (a real buyer, whatever else they sell)
+      - they sell this company: Sell Interest, their own Sell deal (any stage), or a
+        colleague's live Sell deal
+      - they only sell: IQF "Unnecessary", or Sell deals with no Buy deal and no Buy
+        Interest anywhere
+    deals.json unreadable -> a reason too: never record an interest that wasn't checked."""
+    pid = _normalize_id((person or {}).get("id"))
+    target = _click_co_key(co_name)
+    try:
+        live = (_fetch_json(s3, "deals.json") or {}).get("deals", []) or []
+        sec_ids = json.loads(s3.get_object(Bucket="pipeline-token", Key="agent-data.json")["Body"].read()
+                             ).get("security_ids", {}) or {}
+    except Exception as e:
+        print(f"click seller check failed pid={pid}: {e}")
+        return "could not check whether they are a seller"
+    sell_ids = {int(v["s"]) for k, v in sec_ids.items()
+                if isinstance(v, dict) and v.get("s") and _click_co_key(k) == target}
+    sells_here, sells_any, buys_any = "", False, False
+    if sell_ids & _cf_option_ids(person, CF_PERSON_SELL_INTERESTS):
+        sells_here = "has a Sell Interest in " + co_name
+    for deals, is_live in ((live, True), (_load_closed_deals(s3) or [], False)):
+        for d in deals:
+            side = _deal_side(d)
+            if side is None:
+                continue
+            mine = pid is not None and _deal_primary_id(d) == pid
+            here = _click_co_key(_company_name(d)) == target
+            if side == "BUY":
+                if mine and here:
+                    return ""
+                buys_any = buys_any or mine
+                continue
+            sells_any = sells_any or mine
+            if here and not sells_here:
+                if mine:
+                    sells_here = "has their own Sell deal in " + co_name
+                elif is_live and _sell_deal_role(d, person) == " (s)":
+                    sells_here = "their firm has a live Sell deal in " + co_name
+    if sells_here:
+        return sells_here
+    if _cf_option_id(person, CF_IQF) == OPT_IQF_UNNECESSARY:
+        return "seller only (IQF Unnecessary)"
+    if sells_any and not buys_any and not _cf_option_ids(person, CF_PERSON_BUY_INTERESTS):
+        return "seller only (Sell deals, no buying history)"
+    return ""
+
+
 def _handle_mailer_click_co(params, method="GET", meta=None):
     pid_raw = str(params.get("pid") or "").strip()
     co_name = str(params.get("co") or "").strip()
@@ -5264,12 +5318,18 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
         who_email = _person_email(person) or ""
         interest_status = "note only"
         pd_resp = _cf_option_id(person, CF_PARTNER_DESK_RESPONSE)
+        seller_reason = ""
         if cls == "human" and not read_ok:
             interest_status = "Buy Interest NOT added — person record could not be read"
         elif cls == "human" and intermediary:
             interest_status = "Buy Interest NOT added — intermediary"
         elif cls == "human" and pd_resp in REFERRAL_LOCKED:
             interest_status = "Buy Interest NOT added — referral-locked account"
+        elif cls == "human" and not email_mode:
+            # The weekly's company link is "N Buyers - Make an offer": a seller's button.
+            interest_status = "Buy Interest NOT added — \"Make an offer\" is the sellers' button, so they may have shares to sell"
+        elif cls == "human" and (seller_reason := _click_seller_reason(s3, person, co_name)):
+            interest_status = "Buy Interest NOT added — seller checking prices: " + seller_reason
         elif cls == "human":
             agent_obj = s3.get_object(Bucket="pipeline-token", Key="agent-data.json")
             agent_data = json.loads(agent_obj["Body"].read())
@@ -5307,12 +5367,15 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
                     print(f"security_ids refresh failed: {re}")
             if entry:
                 existing = _cf_option_ids(person, CF_PERSON_BUY_INTERESTS)
-                new_ids = sorted(existing | {int(entry)})
-                res = call_pipeline_api("PUT", f"/people/{pid}.json",
-                                        {"person": {"custom_fields": {CF_PERSON_BUY_INTERESTS: new_ids}}},
-                                        jwt=jwt)
-                interest_status = ("Buy Interest added" if res.get("status") == 200
-                                   else f"Buy Interest write FAILED ({res.get('status')})")
+                if int(entry) in existing:
+                    interest_status = "Buy Interest already on file"
+                else:
+                    new_ids = sorted(existing | {int(entry)})
+                    res = call_pipeline_api("PUT", f"/people/{pid}.json",
+                                            {"person": {"custom_fields": {CF_PERSON_BUY_INTERESTS: new_ids}}},
+                                            jwt=jwt)
+                    interest_status = ("Buy Interest added" if res.get("status") == 200
+                                       else f"Buy Interest write FAILED ({res.get('status')})")
             else:
                 interest_status = "Buy Interest NOT added — no security entry for '" + co_name + "' in agent-data.json"
         if WRITE_CLICK_NOTES:
@@ -5328,16 +5391,16 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
         if cls == "human":
             alert = (who + " (" + who_email + ") "
                      + ("requested info on " + co_name + " via the news mailer.\n\n" if email_mode
-                        else "clicked " + co_name + " buy order in the weekly mailer.\n\n")
+                        else "pressed \"Make an offer\" on " + co_name + " in the weekly mailer.\n\n")
                      + interest_status + "\n\n"
                      + ("→ sent to Partner Desk\n\n" if gated else "")
                      + "Person: https://app.pipelinecrm.com/people/" + str(pid) + "\n")
             boto3.client("ses", region_name=SES_REGION).send_email(
                 Source=FROM_ADDR,
                 Destination={"ToAddresses": TO_ADDRS},
-                Message={"Subject": {"Data": ("[Intermediary] " if intermediary else "")
+                Message={"Subject": {"Data": ("[Intermediary] " if intermediary else "[Seller] " if seller_reason else "")
                                      + (("Info request: " + who + " — " + co_name) if email_mode
-                                        else ("Mailer click: " + who + " — " + co_name + " (buy)")),
+                                        else ("Mailer click: " + who + " — " + co_name + " (make an offer)")),
                                      "Charset": "UTF-8"},
                          "Body": {"Text": {"Data": alert, "Charset": "UTF-8"}}},
             )
@@ -5413,12 +5476,15 @@ def _handle_mailer_click(params, method="GET", meta=None):
         who_email = _person_email(person) or ""
         interest_status = "note only"
         pd_resp = _cf_option_id(person, CF_PARTNER_DESK_RESPONSE)
+        seller_reason = ""
         if side == "SELL" and cls == "human" and not read_ok:
             interest_status = "Buy Interest NOT added — person record could not be read"
         elif side == "SELL" and cls == "human" and intermediary:
             interest_status = "Buy Interest NOT added — intermediary"
         elif side == "SELL" and cls == "human" and pd_resp in REFERRAL_LOCKED:
             interest_status = "Buy Interest NOT added — referral-locked account"
+        elif side == "SELL" and cls == "human" and (seller_reason := _click_seller_reason(s3, person, co_name)):
+            interest_status = "Buy Interest NOT added — seller checking prices: " + seller_reason
         elif side == "SELL" and cls == "human":
             agent_obj = s3.get_object(Bucket="pipeline-token", Key="agent-data.json")
             agent_data = json.loads(agent_obj["Body"].read())
@@ -5456,12 +5522,15 @@ def _handle_mailer_click(params, method="GET", meta=None):
                     print(f"security_ids refresh failed: {re}")
             if entry:
                 existing = _cf_option_ids(person, CF_PERSON_BUY_INTERESTS)
-                new_ids = sorted(existing | {int(entry)})
-                res = call_pipeline_api("PUT", f"/people/{pid}.json",
-                                        {"person": {"custom_fields": {CF_PERSON_BUY_INTERESTS: new_ids}}},
-                                        jwt=jwt)
-                interest_status = ("Buy Interest added" if res.get("status") == 200
-                                   else f"Buy Interest write FAILED ({res.get('status')})")
+                if int(entry) in existing:
+                    interest_status = "Buy Interest already on file"
+                else:
+                    new_ids = sorted(existing | {int(entry)})
+                    res = call_pipeline_api("PUT", f"/people/{pid}.json",
+                                            {"person": {"custom_fields": {CF_PERSON_BUY_INTERESTS: new_ids}}},
+                                            jwt=jwt)
+                    interest_status = ("Buy Interest added" if res.get("status") == 200
+                                       else f"Buy Interest write FAILED ({res.get('status')})")
             else:
                 interest_status = "Buy Interest NOT added — no security entry for '" + co_name + "' in agent-data.json"
         src_label = "news mailer" if str(params.get("src") or "") == "news" else "weekly newsletter"
@@ -5482,7 +5551,7 @@ def _handle_mailer_click(params, method="GET", meta=None):
             boto3.client("ses", region_name=SES_REGION).send_email(
                 Source=FROM_ADDR,
                 Destination={"ToAddresses": TO_ADDRS},
-                Message={"Subject": {"Data": ("[Intermediary] " if intermediary else "") + "Mailer click: " + who + " — " + co_name + " (" + side.lower() + ")", "Charset": "UTF-8"},
+                Message={"Subject": {"Data": ("[Intermediary] " if intermediary else "[Seller] " if seller_reason else "") + "Mailer click: " + who + " — " + co_name + " (" + side.lower() + ")", "Charset": "UTF-8"},
                          "Body": {"Text": {"Data": alert, "Charset": "UTF-8"}}},
             )
     except Exception as e:
