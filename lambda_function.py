@@ -4870,6 +4870,10 @@ _DC_ORG_MARKERS = ("amazon", "aws", "microsoft", "azure", "google", "oracle clou
                    "barracuda", "zscaler", "palo alto", "fortinet", "sophos", "trend micro",
                    "broadcom", "symantec", "cloudflare", "fastly", "hosting", "datacenter",
                    "data center", "servers", "vps")
+# Privacy / satellite networks ordinary people browse from. Their traffic leaves through
+# Cloudflare, Akamai or Fastly, so the vendor markers and the hosting flag both misread it.
+# Matched on the network name only; "Cloudflare" alone stays a data center.
+_CONSUMER_NET_MARKERS = ("icloud private relay", "cloudflare warp", "starlink", "spacex")
 _MOBILE_UA_MARKERS = ("iphone", "ipad", "android", "mobile")
 
 
@@ -4899,7 +4903,8 @@ def _ip_is_datacenter(s3, ip, ua=""):
     """Return (is_dc, org). Data-center verdict requires either a known cloud/security
     vendor in the network name, or the lookup's hosting flag combined with a desktop
     browser. Hosting flag alone is NOT enough — residential ISPs in some regions are
-    mislabelled as hosting. Unknown/failed lookups return (False, '')."""
+    mislabelled as hosting. Consumer relays (iCloud Private Relay, Cloudflare WARP, Starlink)
+    are never a data center; the other click checks still apply. Unknown/failed lookups return (False, '')."""
     ip = str(ip or "").strip()
     if not ip:
         return False, ""
@@ -4934,6 +4939,9 @@ def _ip_is_datacenter(s3, ip, ua=""):
                     pass
         except Exception as e:
             print(f"ip lookup failed {ip}: {e}")
+    # Checked on the saved name too, so entries cached before this rule are read correctly.
+    if any(m in org.lower() for m in _CONSUMER_NET_MARKERS):
+        return False, org
     mobile = any(m in (ua or "").lower() for m in _MOBILE_UA_MARKERS)
     dc = kw or (host and not mobile)
     return dc, org

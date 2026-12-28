@@ -144,6 +144,29 @@ class ScannerRule(unittest.TestCase):
         self.assertEqual(self.click(7, DC), "scanner")
         self.assertTrue(self.last_reason().startswith("data-center IP"))
 
+    def net(self, ip, org):
+        self.s3.objects[(B, "ip-cache/" + ip + ".json")] = json.dumps(
+            {"at": T0.timestamp(), "kw": True, "host": True, "org": org}).encode()
+
+    def test_consumer_relays_are_human(self):
+        for i, org in enumerate(("iCloud Private Relay | AS54113 Fastly, Inc. | Fastly, Inc.",
+                                 "iCloud Private Relay | AS36183 Akamai Technologies, Inc. | Akamai",
+                                 "Cloudflare WARP | AS13335 Cloudflare, Inc. | Cloudflare, Inc.",
+                                 "SpaceX Services, Inc. | AS13335 Cloudflare, Inc. | SpaceX Services")):
+            ip = "9.9.9." + str(i)
+            self.net(ip, org)
+            self.assertEqual(self.click(100 + i, ip), "human", org)
+
+    def test_plain_cloudflare_and_relay_with_scanner_ua_still_scanner(self):
+        self.net("9.9.8.1", "Cloudflare, Inc. | AS13335 Cloudflare, Inc. | Cloudflare, Inc.")
+        self.assertEqual(self.click(201, "9.9.8.1"), "scanner")
+        self.net("9.9.8.2", "iCloud Private Relay | AS54113 Fastly, Inc. | Fastly, Inc.")
+        self.assertEqual(self.click(202, "9.9.8.2", SCANNER_UA), "scanner")
+
+    def test_relay_shared_by_many_recipients_still_scanner(self):
+        self.net("9.9.8.3", "Cloudflare WARP | AS13335 Cloudflare, Inc. | Cloudflare, Inc.")
+        self.assertEqual([self.click(300 + i, "9.9.8.3") for i in range(5)], ["human"] * 4 + ["scanner"])
+
     def test_scanner_ua_later_still_scanner(self):
         self.scanner_burst(7, HOME_A)
         self.at(3 * 3600)

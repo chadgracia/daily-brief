@@ -108,6 +108,12 @@ jobs:
           for ts, pid, n, verdicts, fnh in sorted(rows):
               print(f"  {pid:>10} | {ts} | {n:3d} | {','.join(verdicts)} | {fnh}")
 
+          print("\nConsumer-network clicks judged scanner (pid | did | ts | reason):")
+          NETS = ("icloud private relay", "cloudflare warp", "starlink", "spacex")
+          for c in sorted(clicks, key=lambda c: str(c.get("ts") or "")):
+              if str(c.get("verdict")) == "scanner" and any(m in str(c.get("reason") or "").lower() for m in NETS):
+                  print(f"  NET {c.get('pid')} | {c.get('did')} | {c.get('ts')} | {c.get('reason')}")
+
           print("\nPids flagged scanner with a click >10 min after their first click:",
                 len(blocked_likely_real))
           for pid in sorted(blocked_likely_real):
