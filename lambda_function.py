@@ -4544,20 +4544,20 @@ def _mailer_bid_table(title, bids, person_id):
     out = [
         '<h2 style="font-size:16px;margin:28px 0 8px 0;color:#111827;">' + escape(title) + "</h2>",
         '<table style="border-collapse:collapse;width:100%;">',
-        "<tr><th " + th + ">Company</th><th " + th + ">Bid per share</th><th " + th + ">Size</th>"
-        "<th " + th + ">Structure</th><th " + th + "></th></tr>",
+        "<tr><th " + th + ">Company</th><th " + th + ">Bid</th><th " + th + ">Size</th>"
+        "<th " + th + ">Structure</th></tr>",
     ]
     for d in bids:
         name = _company_name(d) or _deal_title(d)
         # The company link, not the deal link: "Make an offer" is the sellers' button and
         # never records a Buy Interest.
         out.append(
-            "<tr><td " + td + '><span style="font-weight:600;">' + escape(name) + "</span></td>"
+            "<tr><td " + td + '><span style="font-weight:600;">' + escape(name) + "</span><br>"
+            '<a href="' + _mailer_click_url_co(person_id, name)
+            + '" style="color:#1d4ed8;font-size:13px;font-weight:600;text-decoration:none;">Make an offer</a></td>'
             "<td " + td + ">" + escape(_bid_price_text(d)) + "</td>"
             "<td " + td + ">" + escape(_mailer_size(d)) + "</td>"
-            "<td " + td + ">" + escape(_deal_structure_label(d) or "—") + "</td>"
-            "<td " + td + '><a href="' + _mailer_click_url_co(person_id, name)
-            + '" style="color:#1d4ed8;font-weight:600;text-decoration:none;">Make an offer</a></td></tr>'
+            "<td " + td + ">" + escape(_deal_structure_label(d) or "—") + "</td></tr>"
         )
     out.append("</table>")
     return "".join(out)
@@ -4618,7 +4618,7 @@ def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, 
         "</td>"
         "</tr></table>"
         + _mailer_table("Sell orders — current availability", sells, person_id, None, logos)
-        + _mailer_bid_table("Live bids — buyers ready now", bids or [], person_id)
+        + _mailer_bid_table("Live bids", bids or [], person_id)
         + _mailer_buy_table("Buy orders — active demand", _mailer_buys_without_bids(buys, bids or []),
                             person_id, buyer_counts, logos)
         + MAILER_SIGNATURE_HTML
