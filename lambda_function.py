@@ -11,7 +11,7 @@ import time
 import uuid
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import escape, unescape
 from urllib.parse import quote
 
@@ -4490,6 +4490,85 @@ def _mailer_buy_table(title, companies, person_id, buyer_counts=None, logos=None
     return "".join(out)
 
 
+# ── Live bids in the weekly (Chad, Dec 29 2026) ──────────────────────────────
+# A ticked Buy deal is shown as a real bid (price, size, structure), never who is bidding.
+BID_FRESH_DAYS = 90
+CF_LAST_CONFIRMED = "custom_label_4012491"
+
+
+def _bid_date(deal):
+    """Newest of Last Confirmed and created_at. Never updated_at: bulk edits move it."""
+    out = None
+    for v in (_cf(deal, CF_LAST_CONFIRMED), deal.get("created_at")):
+        m = re.match(r"\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})", str(v or ""))
+        if m:
+            try:
+                d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                continue
+            out = d if out is None or d > out else out
+    return out
+
+
+def _mailer_live_bids(buys, today=None):
+    """Buy deals fit to show as bids: a price or a size, and confirmed or created in the last
+    BID_FRESH_DAYS. Checked again at send time, so a stale tick is never sent."""
+    today = today or datetime.now(timezone.utc).date()
+    out = []
+    for d in buys:
+        when = _bid_date(d)
+        if when is None or (today - when).days > BID_FRESH_DAYS:
+            continue
+        if not ((_cf_number(d, CF_GROSS) or 0) > 0 or _cf_number(d, CF_TICKET_MIN) or _cf_number(d, CF_TICKET_MAX)):
+            continue
+        out.append(d)
+    out.sort(key=lambda d: (0 if (_cf_number(d, CF_GROSS) or 0) > 0 else 1,
+                            (_company_name(d) or _deal_title(d)).strip().lower(),
+                            -(_cf_number(d, CF_GROSS) or 0)))
+    return out
+
+
+def _bid_price_text(deal):
+    v = _cf_number(deal, CF_GROSS)
+    return _fmt_price(v) if v and v > 0 else "Open to offers"
+
+
+def _mailer_bid_table(title, bids, person_id):
+    if not bids:
+        return ""
+    th = (
+        'style="text-align:left;padding:8px 10px;border-bottom:2px solid #1f2937;'
+        'font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:#374151;"'
+    )
+    td = 'style="padding:9px 10px;border-bottom:1px solid #e5e7eb;font-size:14px;color:#1f2937;"'
+    out = [
+        '<h2 style="font-size:16px;margin:28px 0 8px 0;color:#111827;">' + escape(title) + "</h2>",
+        '<table style="border-collapse:collapse;width:100%;">',
+        "<tr><th " + th + ">Company</th><th " + th + ">Bid per share</th><th " + th + ">Size</th>"
+        "<th " + th + ">Structure</th><th " + th + "></th></tr>",
+    ]
+    for d in bids:
+        name = _company_name(d) or _deal_title(d)
+        # The company link, not the deal link: "Make an offer" is the sellers' button and
+        # never records a Buy Interest.
+        out.append(
+            "<tr><td " + td + '><span style="font-weight:600;">' + escape(name) + "</span></td>"
+            "<td " + td + ">" + escape(_bid_price_text(d)) + "</td>"
+            "<td " + td + ">" + escape(_mailer_size(d)) + "</td>"
+            "<td " + td + ">" + escape(_deal_structure_label(d) or "—") + "</td>"
+            "<td " + td + '><a href="' + _mailer_click_url_co(person_id, name)
+            + '" style="color:#1d4ed8;font-weight:600;text-decoration:none;">Make an offer</a></td></tr>'
+        )
+    out.append("</table>")
+    return "".join(out)
+
+
+def _mailer_buys_without_bids(buys, bids):
+    """A company shown as a real bid isn't repeated in the "N Buyers" list."""
+    shown = {_norm_company(_company_name(d) or _deal_title(d)) for d in bids}
+    return [t for t in buys if _norm_company(t[0]) not in shown]
+
+
 WEEKLY_NOTE_KEY = "weekly-note.json"
 
 
@@ -4516,7 +4595,8 @@ def _weekly_note_html(note):
                    + escape(p).replace("\n", "<br>") + "</p>" for p in paras if p)
 
 
-def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, logos=None, note=""):
+def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, logos=None, note="",
+                         bids=None):
     greet = "Hello " + escape(first_name) + "," if first_name else "Hello,"
     return (
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,'
@@ -4538,7 +4618,9 @@ def _render_mailer_email(first_name, person_id, sells, buys, buyer_counts=None, 
         "</td>"
         "</tr></table>"
         + _mailer_table("Sell orders — current availability", sells, person_id, None, logos)
-        + _mailer_buy_table("Buy orders — active demand", buys, person_id, buyer_counts, logos)
+        + _mailer_bid_table("Live bids — buyers ready now", bids or [], person_id)
+        + _mailer_buy_table("Buy orders — active demand", _mailer_buys_without_bids(buys, bids or []),
+                            person_id, buyer_counts, logos)
         + MAILER_SIGNATURE_HTML
         + _weekly_unsub_footer_html(person_id)
         + "</div>"
@@ -5575,6 +5657,31 @@ def _mailer_buy_co_column(title, companies, selected):
             '<input type="checkbox" name="deal" value="' + escape(val, quote=True) + '"' + checked + "> "
             + escape(name) + ' <span style="color:#9ca3af;">(' + str(n) + " bid"
             + ("" if n == 1 else "s") + ")</span></label>"
+        )
+    out.append("</div>")
+    return "".join(out)
+
+
+def _mailer_bid_column(bids, selected):
+    """Composer list of live bids. The buyer's name shows here only, never in the email."""
+    out = ['<div style="flex:1;min-width:280px;">'
+           '<h3 style="font-size:14px;margin:0 0 8px 0;">Live bids (' + str(len(bids)) + ")</h3>"
+           '<p style="font-size:12px;color:#6b7280;margin:0 0 6px 0;">Buy orders confirmed or added in the last '
+           + str(BID_FRESH_DAYS) + " days. Buyers see price, size and structure. The name in brackets is only for you.</p>"]
+    for d in bids:
+        did = str(d.get("id"))
+        pc = _primary_contact(d)
+        who = " ".join(x for x in (pc.get("first_name"), pc.get("last_name")) if x).strip()
+        when = _bid_date(d)
+        out.append(
+            '<label style="display:block;padding:4px 0;font-size:13px;">'
+            '<input type="checkbox" name="deal" value="' + did + '"' + (" checked" if did in selected else "") + "> "
+            + '<a href="https://app.pipelinecrm.com/deals/' + did
+            + '" target="_blank" style="color:#1f2937;text-decoration:none;border-bottom:1px dotted #9ca3af;">'
+            + escape(_company_name(d) or _deal_title(d)) + "</a>"
+            + (' <span style="color:#9ca3af;">(' + escape(who) + ")</span>" if who else "")
+            + " &middot; " + escape(_bid_price_text(d)) + " &middot; " + escape(_mailer_size(d))
+            + ' <span style="color:#9ca3af;">' + (when.strftime("%b ") + str(when.day) if when else "") + "</span></label>"
         )
     out.append("</div>")
     return "".join(out)
@@ -6670,9 +6777,10 @@ def _handle_mailer_send(body):
     sells_all, buys_all = _mailer_eligible(deals, counts, s3)
     selected = _load_mailer_selection(s3)
     sells = [d for d in sells_all if str(d.get("id")) in selected]
+    bids = [d for d in _mailer_live_bids(buys_all) if str(d.get("id")) in selected]
     selected_lc = {str(x).lower() for x in selected}
     buys = [(nm, n) for nm, n in _mailer_buy_companies(s3, counts) if ("c:" + nm).lower() in selected_lc]
-    if not sells and not buys:
+    if not sells and not buys and not bids:
         return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
                 "body": json.dumps({"ok": False, "error": "nothing selected"})}
     try:
@@ -6720,7 +6828,7 @@ def _handle_mailer_send(body):
                 continue
             npid = _normalize_id(pid)
             try:
-                html = _render_mailer_email(first, npid, sells, buys, counts, True, note)
+                html = _render_mailer_email(first, npid, sells, buys, counts, True, note, bids)
                 ses.send_email(
                     Source=MAILER_FROM,
                     Destination={"ToAddresses": [email]},
@@ -6746,7 +6854,7 @@ def _handle_mailer_send(body):
                 [("Sent", sent), ("Failed", failed), (SKIPPED_RECENT_LABEL, skipped_recent), ("Blocked", blocked),
                  ("Excluded (Referral – Client)", excluded), ("Saved search", search_id), ("Dedupe file", progress_key),
                  ("Limit", lim_raw if lim_raw.isdigit() and int(lim_raw) > 0 else "none")],
-                lambda: _render_mailer_email("Chad", MAILER_PREVIEW_PID, sells, buys, counts, True, note),
+                lambda: _render_mailer_email("Chad", MAILER_PREVIEW_PID, sells, buys, counts, True, note, bids),
                 lambda: _archive_csv_rows(all_rows, blocked_rows, excluded_rows, limited_rows, outcome))
         lock_released = _release_send_lock(s3, lock_at, sent)
         report = (("" if lock_released else SEND_LOCK_WARNING + "\n\n")
@@ -6758,7 +6866,8 @@ def _handle_mailer_send(body):
                   + "\nNo email on record: " + str(len(missing))
                   + "\nExcluded (Referral – Client): " + str(excluded)
                   + "\nBlocked: " + str(blocked)
-                  + "\nSell orders: " + str(len(sells)) + "  Buy companies: " + str(len(buys)) + "\n"
+                  + "\nSell orders: " + str(len(sells)) + "  Live bids: " + str(len(bids))
+                  + "  Buy companies: " + str(len(buys)) + "\n"
                   + "Dedupe file: " + progress_key + "\n"
                   + ("ARCHIVE EMAIL FAILED: " + archive_err + "\n" if archive_err else ""))
         try:
@@ -6790,11 +6899,12 @@ def _handle_mailer_test(body):
     sells_all, buys_all = _mailer_eligible(deals, counts, s3)
     selected = _load_mailer_selection(s3)
     sells = [d for d in sells_all if str(d.get("id")) in selected]
+    bids = [d for d in _mailer_live_bids(buys_all) if str(d.get("id")) in selected]
     selected_lc = {str(x).lower() for x in selected}
     buys = [(nm, n) for nm, n in _mailer_buy_companies(s3, counts) if ("c:" + nm).lower() in selected_lc]
     note = str(body.get("note") or "")
     _save_weekly_note(s3, note)
-    email_html = _render_mailer_email("Chad", pid, sells, buys, counts, True, note)
+    email_html = _render_mailer_email("Chad", pid, sells, buys, counts, True, note, bids)
     boto3.client("ses", region_name=SES_REGION).send_email(
         Source=MAILER_FROM,
         Destination={"ToAddresses": ["cgracia@rainmakersecurities.com"]},
@@ -6805,7 +6915,7 @@ def _handle_mailer_test(body):
     _merge_send_times(s3, {str(pid): datetime.now(timezone.utc).timestamp()})
     return {"statusCode": 200,
             "headers": {"Content-Type": "application/json"},
-            "body": json.dumps({"ok": True, "sells": len(sells), "buys": len(buys)})}
+            "body": json.dumps({"ok": True, "sells": len(sells), "buys": len(buys), "bids": len(bids)})}
 
 
 def _render_mailer_composer(pid):
@@ -6816,10 +6926,11 @@ def _render_mailer_composer(pid):
     buy_cos = _mailer_buy_companies(s3, counts)
     selected = _load_mailer_selection(s3)
     sells = [d for d in sells_all if str(d.get("id")) in selected]
+    bids = [d for d in _mailer_live_bids(buys_all) if str(d.get("id")) in selected]
     selected_lc = {str(x).lower() for x in selected}
     buys = [(nm, n) for nm, n in buy_cos if ("c:" + nm).lower() in selected_lc]
     note = _load_weekly_note(s3)
-    email_html = _render_mailer_email("Chad", pid, sells, buys, counts, True, note)
+    email_html = _render_mailer_email("Chad", pid, sells, buys, counts, True, note, bids)
 
     html = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -6865,10 +6976,12 @@ def _render_mailer_composer(pid):
         'border-radius:6px;padding:16px;margin-bottom:24px;">'
         + _mailer_composer_column("Sell orders (" + str(len(sells_all)) + ")", sells_all, selected,
                                   _mailer_seller_firms(sells_all))
+        + _mailer_bid_column(_mailer_live_bids(buys_all), selected)
         + _mailer_buy_co_column("Buy interest (" + str(len(buy_cos)) + " companies)", buy_cos, selected)
         + "</div>"
         '<p style="color:#6b7280;font-size:13px;margin:0 0 8px 0;">Preview as recipient &middot; '
-        + str(len(sells)) + " sell / " + str(len(buys)) + " buy selected</p>"
+        + str(len(sells)) + " sell / " + str(len(bids)) + " live bids / "
+        + str(len(buys)) + " buy interest selected</p>"
         '<div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:6px;">'
         + email_html + "</div></div>"
         + MAILER_COMPOSER_SCRIPT
