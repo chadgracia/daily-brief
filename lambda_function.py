@@ -6006,7 +6006,99 @@ def _render_letter_email(first_name, person_id, content):
     return "".join(out)
 
 
+def _flyer_text(text):
+    """Escaped text; **bold** is the only markup."""
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escape(str(text or "")))
+
+
+def _render_flyer_email(first_name, person_id, content):
+    """A one-company offer ("flyer": {...} in the news content): title, paragraphs, bulleted
+    sections, a terms table, risks, one tracked deal button (items[0]), signature, sources."""
+    fl = content["flyer"]
+    p = '<p style="margin:0 0 14px 0;">'
+    out = [
+        '<div style="max-width:640px;font-family:Aptos,Calibri,\'Segoe UI\',Helvetica,Arial,sans-serif;'
+        'font-size:15px;line-height:1.5;color:#000000;">',
+        '<a href="' + MAILER_BASE_URL + '?view=click&pid=' + str(person_id)
+        + '&hp=1&t=' + _mailer_token(person_id, "hp") + '" '
+        'style="display:none;visibility:hidden;color:#ffffff;font-size:1px;">&#8203;</a>',
+    ]
+
+    def heading(text):
+        return ('<p style="font-size:16px;font-weight:700;color:#1f3a52;margin:24px 0 8px 0;">'
+                + _flyer_text(text) + "</p>")
+
+    if fl.get("title"):
+        out.append('<p style="font-size:24px;line-height:1.25;font-weight:700;color:#1f3a52;'
+                   'margin:0 0 16px 0;">' + _flyer_text(fl["title"]) + "</p>")
+    out.append(p + ("Hello " + escape(first_name) + "," if first_name else "Hello,") + "</p>")
+    for para in fl.get("paragraphs") or []:
+        out.append(p + _flyer_text(para) + "</p>")
+    for sec in fl.get("sections") or []:
+        out.append(heading(sec.get("heading")))
+        out.append('<ul style="margin:0 0 14px 0;padding-left:20px;">'
+                   + "".join('<li style="margin:0 0 6px 0;">' + _flyer_text(b) + "</li>"
+                             for b in sec.get("bullets") or []) + "</ul>")
+    if fl.get("terms"):
+        cell = '<td style="padding:7px 14px;border-bottom:1px solid #dddddd;'
+        out.append(heading("The terms"))
+        out.append('<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;'
+                   'border-collapse:collapse;border-top:1px solid #dddddd;margin:0 0 18px 0;font-size:15px;">'
+                   + "".join("<tr>" + cell + 'color:#555555;width:110px;">' + _flyer_text(k) + "</td>"
+                             + cell + 'font-weight:600;">' + _flyer_text(v) + "</td></tr>"
+                             for k, v in fl["terms"]) + "</table>")
+    if fl.get("risks"):
+        out.append(p + "<b>Risks:</b> " + _flyer_text(fl["risks"]) + "</p>")
+    did = _normalize_id(((content.get("items") or [{}])[0]).get("deal_id"))
+    if did:
+        out.append('<p style="margin:22px 0;"><a href="'
+                   + _news_click_url(person_id, did).replace("&", "&amp;")
+                   + '" style="display:inline-block;background:#1f3a52;color:#ffffff;font-weight:600;'
+                   'padding:11px 22px;border-radius:6px;text-decoration:none;">'
+                   + escape(str(fl.get("button") or "See the deal")) + "</a></p>")
+    out.append(p + "Best wishes,<br><br>Chad Gracia<br>"
+               "Registered Representative, Rainmaker Securities<br>"
+               "WhatsApp: +1-917-549-8969</p>")
+    if fl.get("sources"):
+        out.append('<p style="font-size:12px;color:#555555;margin:0 0 20px 0;">Sources: '
+                   + ", ".join('<a href="' + escape(str(u), quote=True) + '" style="color:#0563C1;">'
+                               + escape(str(t)) + "</a>" for t, u in fl["sources"]) + "</p>")
+    out.append(MAILER_DISCLOSURE_HTML)
+    out.append(_weekly_unsub_footer_html(person_id))
+    out.append("</div>")
+    return "".join(out)
+
+
+def _news_content_error(data):
+    """Why flyer / skip_person_ids can't be used, or "" when fine."""
+    skip = data.get("skip_person_ids")
+    if skip is not None and not (isinstance(skip, list) and all(str(i).strip().isdigit() for i in skip)):
+        return "skip_person_ids must be a list of person ids"
+    fl = data.get("flyer")
+    if fl is None:
+        return ""
+    if not isinstance(fl, dict):
+        return "flyer must be an object"
+    if len(data.get("items") or []) != 1 or not str(data["items"][0].get("deal_id") or "").isdigit():
+        return "a flyer needs exactly one item with a deal_id"
+    for key in ("terms", "sources"):
+        rows = fl.get(key) or []
+        if not isinstance(rows, list) or not all(isinstance(r, list) and len(r) == 2 for r in rows):
+            return key + " must be a list of pairs"
+    if not all(str(u).startswith("https://") for _t, u in fl.get("sources") or []):
+        return "sources must be https links"
+    if not all(isinstance(x, dict) for x in fl.get("sections") or []):
+        return "sections must be objects"
+    return ""
+
+
+def _news_skip_pids(content):
+    return {str(i).strip() for i in content.get("skip_person_ids") or []}
+
+
 def _render_news_email(first_name, person_id, content):
+    if content.get("flyer"):
+        return _render_flyer_email(first_name, person_id, content)
     if content.get("letter"):
         return _render_letter_email(first_name, person_id, content)
     greet = "Hello " + escape(first_name) + "," if first_name else "Hello,"
@@ -6102,6 +6194,10 @@ def _handle_news_save(body):
     except Exception as e:
         return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
                 "body": json.dumps({"ok": False, "error": "Invalid JSON: " + str(e)})}
+    bad = _news_content_error(data)
+    if bad:
+        return {"statusCode": 400, "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "error": bad})}
     subj = str(body.get("subject") or "").strip()
     sid = str(body.get("search_id") or "").strip()
     if subj:
@@ -6281,7 +6377,7 @@ def _save_recent_sent(s3, progress_key, sent_at):
                   ContentType="application/json")
 
 
-def _bulk_recipients(search_id, referral_emails, lim_raw="", log_blocked=False):
+def _bulk_recipients(search_id, referral_emails, lim_raw="", log_blocked=False, skip_pids=()):
     """The bulk-send recipient pipeline shared by the sends and their prechecks:
     fetch -> split blocked -> drop Referral – Client -> limit."""
     rows, missing = _fetch_mailer_rows(search_id)
@@ -6295,8 +6391,10 @@ def _bulk_recipients(search_id, referral_emails, lim_raw="", log_blocked=False):
     if log_blocked:
         for r in blocked_rows:
             print(f"mailer blocked: {r[1]}")
-    excluded_rows = [r for r in rows if r[1].strip().lower() in referral_emails]
-    rows = [r for r in rows if r[1].strip().lower() not in referral_emails]
+    def _excluded(r):
+        return r[1].strip().lower() in referral_emails or str(_normalize_id(r[2])) in skip_pids
+    excluded_rows = [r for r in rows if _excluded(r)]
+    rows = [r for r in rows if not _excluded(r)]
     limited_rows = []
     lim_raw = str(lim_raw or "").strip()
     if lim_raw.isdigit() and int(lim_raw) > 0:
@@ -6327,7 +6425,8 @@ def _bulk_precheck(body, kind, use_limit):
     try:
         s3 = boto3.client("s3", region_name=S3_REGION)
         referral_emails = _pd_referral_client_emails(s3)
-        r = _bulk_recipients(search_id, referral_emails, body.get("limit") if use_limit else "")
+        skip = _news_skip_pids(_load_news_mailer(s3)) if kind == "news" else ()
+        r = _bulk_recipients(search_id, referral_emails, body.get("limit") if use_limit else "", skip_pids=skip)
         recent = _load_recent_sent(s3, _send_progress_key(kind, subject))
     except Exception as e:
         print(f"{kind} send precheck failed: {type(e).__name__}")
@@ -6531,7 +6630,8 @@ def _handle_news_send(body):
         return lock_resp
     lock_released = None
     try:
-        rcp = _bulk_recipients(search_id, referral_emails, log_blocked=True)
+        rcp = _bulk_recipients(search_id, referral_emails, log_blocked=True,
+                               skip_pids=_news_skip_pids(content))
         rows, missing, all_rows = rcp["rows"], rcp["missing"], rcp["all_rows"]
         blocked_rows, excluded_rows = rcp["blocked_rows"], rcp["excluded_rows"]
         blocked, excluded = len(blocked_rows), len(excluded_rows)
