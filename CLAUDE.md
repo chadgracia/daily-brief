@@ -25,6 +25,10 @@
 - "Live bids" table above "Buy orders": ticked Buy deals (Firm / Inquiry, visible) with a price or size, confirmed (4012491) or created in the last 90 days (`BID_FRESH_DAYS`; never updated_at). Re-checked at send time. Shows price, size and structure; the buyer's name appears only in the composer.
 - A company shown as a bid is dropped from the "N Buyers" list. The link is the company "Make an offer" link, so it never records a Buy Interest. Tests: `tests/test_weekly_bids.py`.
 
+## Letter layout + website links (Chad, Dec 29 2026)
+- News content with `"letter": true` renders `_render_letter_email`: intro text, signature, a "Relevant Deals" list (`company`, optional `headline`, `deal_id`), disclosure, unsubscribe link. No title, buttons or Daily Highlight.
+- An item with `email_co` + `"website": true` links with `&w=1`: opens the company's site from the fixed `CO_WEBSITES` list (never a URL from the link) and counts as a Buy Interest under the same rules as `&m=1`. Used for UFORCE, whose deal is Interested-only.
+
 ## Restricted issuers refresh
 - `refresh_restricted` rebuilds `restricted-issuers.json` in the daily brief run (~5am Kyiv) and before every bulk send (Chad, Dec 27 2026: daily is fine, no hourly schedule; `{"action": "build_restricted"}` still works by hand). Chad is emailed when a company is added or removed, or when the daily refresh fails.
 - Mailers: `_is_no_solicit` covers the GC list and the restricted list (composer, weekly, news, clicks). `_restricted_send_gate` re-reads the flags before every bulk send and refuses the send if they can't be checked.

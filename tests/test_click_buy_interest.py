@@ -117,5 +117,44 @@ class CompanyInfoRequest(_Base, unittest.TestCase):
                                            "t": lf._mailer_token("42", "c:SpaceX")}, "POST", {})
 
 
+class CompanyWebsite(_Base, unittest.TestCase):
+    """&w=1 opens the company's own site and still counts as interest (Chad, Dec 29 2026)."""
+    ok_status = 200
+    P = {"pid": "42", "co": "SpaceX", "w": "1"}
+
+    def setUp(self):
+        p = mock.patch.dict(lf.CO_WEBSITES, {"spacex": "https://example.com/"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def handler(self, method="POST", co="SpaceX"):
+        return lf._handle_mailer_click_co(dict(self.P, co=co, t=lf._mailer_token("42", "c:" + co)), method, {})
+
+    def test_get_opens_website(self):
+        with mock.patch.object(lf, "_is_no_solicit", return_value=False), \
+                mock.patch.object(lf, "_pd_gated", return_value=False):
+            self.assertIn('location.replace("https://example.com/")', self.handler("GET")["body"])
+            # A company without a listed website never becomes an open redirect.
+            other = self.handler("GET", co="Other")["body"]
+        self.assertNotIn("example.com", other)
+        self.assertEqual(lf.CO_WEBSITES["uforce"], "https://www.uforce.com/")
+
+
+class Letter(unittest.TestCase):
+    def test_layout_and_links(self):
+        html = lf._render_news_email("Ann", 42, {"letter": True, "intro": "One.\n\nTwo.", "items": [
+            {"company": "Zipline", "headline": "direct shares", "deal_id": 7},
+            {"company": "UFORCE", "email_co": "UFORCE", "website": True}]})
+        self.assertIn("Hello Ann,", html)
+        self.assertLess(html.index("Two."), html.index("Best wishes"))
+        self.assertLess(html.index("Best wishes"), html.index("Relevant Deals"))
+        self.assertLess(html.index("Relevant Deals"), html.index("DISCLOSURE"))
+        self.assertIn("did=7", html)
+        self.assertIn("co=UFORCE", html)
+        self.assertIn("&amp;w=1", html)
+        self.assertIn("view=unsub", html)
+        self.assertNotIn("Daily Highlight", html)
+
+
 if __name__ == "__main__":
     unittest.main()

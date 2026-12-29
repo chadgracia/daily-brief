@@ -71,6 +71,11 @@ CO_NAME_ALIASES = {
 }
 
 
+# Company links that open the company's own site instead of a deal page (Chad, Dec 29 2026).
+# A fixed list, so a mailer link can never be pointed at another address.
+CO_WEBSITES = {"uforce": "https://www.uforce.com/"}
+
+
 def _co_lookup_name(name):
     n = str(name or "").strip()
     return CO_NAME_ALIASES.get(n.lower(), n)
@@ -5124,7 +5129,7 @@ def _handle_mailer_honeypot(params, meta=None):
     return {"statusCode": 204, "headers": {}, "body": ""}
 
 
-def _click_interstitial(dest):
+def _click_interstitial(dest, label="the order"):
     return {"statusCode": 200,
             "headers": {"Content-Type": "text/html; charset=utf-8",
                         "Cache-Control": "no-store"},
@@ -5135,7 +5140,7 @@ def _click_interstitial(dest):
                      '<body style="font-family:-apple-system,BlinkMacSystemFont,'
                      "'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2937;"
                      'max-width:560px;margin:80px auto;padding:0 24px;text-align:center;">'
-                     '<p style="font-size:16px;">Taking you to the order&hellip;</p>'
+                     '<p style="font-size:16px;">Taking you to ' + escape(label) + '&hellip;</p>'
                      '<p><a href="' + dest + '" style="color:#3d5a73;">Continue</a></p>'
                      "<script>try{navigator.sendBeacon(window.location.href);}catch(e){}"
                      "window.location.replace(" + json.dumps(dest) + ");</script>"
@@ -5369,9 +5374,13 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
     pid = int(pid_raw)
     email_mode = str(params.get("m") or "").strip() == "1"
     blocked = _is_no_solicit(co_name)
+    # &w=1: the company's website. Counts as interest, like the &m=1 info request.
+    website = CO_WEBSITES.get(_norm_company(co_name), "") if str(params.get("w") or "").strip() == "1" else ""
     if method != "POST":
         if blocked:
             return _click_no_solicit_page()
+        if website:
+            return _click_interstitial(website, co_name)
         if _pd_gated(pid):
             return _click_interstitial(_pd_desk_url(pid))
         if email_mode:
@@ -5407,7 +5416,7 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
             interest_status = "Buy Interest NOT added — intermediary"
         elif cls == "human" and pd_resp in REFERRAL_LOCKED:
             interest_status = "Buy Interest NOT added — referral-locked account"
-        elif cls == "human" and not email_mode:
+        elif cls == "human" and not (email_mode or website):
             # The weekly's company link is "N Buyers - Make an offer": a seller's button.
             interest_status = "Buy Interest NOT added — \"Make an offer\" is the sellers' button, so they may have shares to sell"
         elif cls == "human" and (seller_reason := _click_seller_reason(s3, person, co_name)):
@@ -5462,7 +5471,9 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
                 interest_status = "Buy Interest NOT added — no security entry for '" + co_name + "' in agent-data.json"
         if WRITE_CLICK_NOTES:
             call_pipeline_api("POST", "/notes.json",
-                              {"note": {"content": (("Requested info on " + co_name + " via news mailer ")
+                              {"note": {"content": (("Clicked " + co_name + " website link in Chad's letter ")
+                                                    if website else
+                                                    ("Requested info on " + co_name + " via news mailer ")
                                                     if email_mode else
                                                     ("Clicked " + co_name + " buy order via weekly newsletter "))
                                         + today + " — " + interest_status
@@ -5472,7 +5483,8 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
                               jwt=jwt)
         if cls == "human":
             alert = (who + " (" + who_email + ") "
-                     + ("requested info on " + co_name + " via the news mailer.\n\n" if email_mode
+                     + ("clicked the " + co_name + " website link in your letter.\n\n" if website
+                        else "requested info on " + co_name + " via the news mailer.\n\n" if email_mode
                         else "pressed \"Make an offer\" on " + co_name + " in the weekly mailer.\n\n")
                      + interest_status + "\n\n"
                      + ("→ sent to Partner Desk\n\n" if gated else "")
@@ -5481,7 +5493,8 @@ def _handle_mailer_click_co(params, method="GET", meta=None):
                 Source=FROM_ADDR,
                 Destination={"ToAddresses": TO_ADDRS},
                 Message={"Subject": {"Data": ("[Intermediary] " if intermediary else "[Seller] " if seller_reason else "")
-                                     + (("Info request: " + who + " — " + co_name) if email_mode
+                                     + (("Letter click: " + who + " — " + co_name + " (website)") if website
+                                        else ("Info request: " + who + " — " + co_name) if email_mode
                                         else ("Mailer click: " + who + " — " + co_name + " (make an offer)")),
                                      "Charset": "UTF-8"},
                          "Body": {"Text": {"Data": alert, "Charset": "UTF-8"}}},
@@ -5948,7 +5961,54 @@ def _news_visibility_warning(blocks):
             + ". Remove it from the news mailer before sending.")
 
 
+def _render_letter_email(first_name, person_id, content):
+    """A plain personal letter ("letter": true in the news content): text, signature, then a
+    short "Relevant Deals" list. Every link is tracked per reader; "website": true with an
+    email_co opens the company's own site (CO_WEBSITES) and still counts as interest."""
+    out = [
+        '<div style="font-family:Aptos,Calibri,\'Segoe UI\',Helvetica,Arial,sans-serif;'
+        'font-size:11pt;color:#000000;">',
+        '<a href="' + MAILER_BASE_URL + '?view=click&pid=' + str(person_id)
+        + '&hp=1&t=' + _mailer_token(person_id, "hp") + '" '
+        'style="display:none;visibility:hidden;color:#ffffff;font-size:1px;">&#8203;</a>',
+        '<p style="font-size:11pt;margin:0 0 1em 0;">'
+        + ("Hello " + escape(first_name) + "," if first_name else "Hello,") + "</p>",
+    ]
+    for chunk in re.split(r"\n\s*\n", str(content.get("intro") or "").replace("\r\n", "\n")):
+        if chunk.strip():
+            out.append(_news_para_html(chunk.strip()).replace("\n", "<br>"))
+    out.append('<p style="font-size:11pt;margin:28px 0 1em 0;">Best wishes,<br><br>Chad Gracia<br>'
+               "Registered Representative, Rainmaker Securities<br>"
+               "WhatsApp: +1-917-549-8969</p>"
+               '<p style="font-size:11pt;margin:0 0 1em 0;">Indications for Accredited Investors: '
+               '<a href="https://trades.graciagroup.com/" style="color:#0563C1;">'
+               "https://trades.graciagroup.com/</a></p>")
+    items = content.get("items") or []
+    if items:
+        out.append('<p style="font-size:11pt;font-weight:700;margin:24px 0 6px 0;">Relevant Deals</p>'
+                   '<ul style="font-size:11pt;margin:0 0 1em 0;padding-left:20px;">')
+        for it in items:
+            did = _normalize_id(it.get("deal_id"))
+            co = str(it.get("company") or it.get("email_co") or "")
+            if did:
+                link = _news_click_url(person_id, did)
+            else:
+                link = (_mailer_click_url_co(person_id, str(it.get("email_co") or "").strip())
+                        + ("&w=1" if it.get("website") else "&m=1"))
+            kind = str(it.get("headline") or "").strip()
+            out.append('<li style="margin:0 0 4px 0;"><a href="' + link.replace("&", "&amp;")
+                       + '" style="color:#0563C1;">' + escape(co) + "</a>"
+                       + (": " + escape(kind) if kind else "") + "</li>")
+        out.append("</ul>")
+    out.append(MAILER_DISCLOSURE_HTML)
+    out.append(_weekly_unsub_footer_html(person_id))
+    out.append("</div>")
+    return "".join(out)
+
+
 def _render_news_email(first_name, person_id, content):
+    if content.get("letter"):
+        return _render_letter_email(first_name, person_id, content)
     greet = "Hello " + escape(first_name) + "," if first_name else "Hello,"
     daily_url = (MAILER_BASE_URL + "?view=daily&amp;pid=" + str(person_id)
                  + "&amp;t=" + _mailer_token(person_id, "daily"))
