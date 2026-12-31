@@ -204,7 +204,7 @@ class QueueDetailsColumns(unittest.TestCase):
         for h in ("Person", "Status", "Details", "Requested"):
             self.assertIn(f">{h}</th>", html)
         self.assertIn(">Hal Hold</a>", html)               # real Pipeline name wins over "Harry H"
-        self.assertNotIn("Harry", html)
+        self.assertIn("Signed up as Harry H<", html)       # ...and the form name is a second line
         self.assertIn(">Dee Dot</a>", html)                # placeholder Pipeline name -> form name
         self.assertIn('<div style="">Nia New</div>', html)  # not in CRM: form name
         self.assertIn('<div style="">(no name)</div>', html)  # no form, no CRM

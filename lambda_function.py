@@ -2842,6 +2842,32 @@ INTERACTIVE_JS = """
         refreshBtn.textContent = "Refreshing…";
         window.location.reload();
       });
+      // A tab left open keeps showing the day it was loaded. On return, reload it when it is
+      // from an earlier day or over 3 hours old; if something was typed, only flag the button.
+      const loadedAt = new Date();
+      let typed = false, reloading = false;
+      document.addEventListener("input", function(e) {
+        if (e.target && e.target.matches("textarea, select, input:not([type=checkbox])")) typed = true;
+      }, true);
+      const checkStale = function() {
+        if (document.visibilityState !== "visible" || reloading) return;
+        const now = new Date();
+        if (now.toDateString() === loadedAt.toDateString() && now - loadedAt < 3 * 3600 * 1000) return;
+        const modal = document.getElementById("daq-invite-modal");
+        if (typed || (modal && modal.style.display === "flex")) {
+          refreshBtn.textContent = "↻ This page is out of date: refresh";
+          refreshBtn.style.color = "#b91c1c";
+          refreshBtn.style.borderColor = "#b91c1c";
+          return;
+        }
+        reloading = true;
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "Refreshing…";
+        window.location.reload();
+      };
+      document.addEventListener("visibilitychange", checkStale);
+      window.addEventListener("focus", checkStale);
+      window.addEventListener("pageshow", checkStale);
     }
     document.querySelectorAll(".crm-post").forEach(btn => {
       btn.addEventListener("click", function() {
@@ -8942,10 +8968,13 @@ def _render_access_queue_pending(s3, now, jwt):
         if not broker and _daq_parked(email, it):
             form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
                                              str(it.get("last_name") or "").strip()) if x)
-            aname = escape(_daq_real_name(name) or form_name or "(no name)")
+            crm_name = _daq_real_name(name)
+            aname = escape(crm_name or form_name or "(no name)")
             if pid:
                 aname = (f'<a href="https://app.pipelinecrm.com/people/{escape(pid)}" target="_blank" '
                          f'rel="noopener" style="{LINK_STYLE_500}">{aname}</a>')
+            if crm_name and form_name and form_name.lower() != crm_name.lower():
+                aname += line("Signed up as " + escape(form_name))
             asked = escape(str(it.get("asked_at") or "")[:10])
             times = _daq_ask_count(it)
             rsubj, rbody = _daq_remind_text(_daq_invite_first(pid, it, people))
@@ -8969,11 +8998,14 @@ def _render_access_queue_pending(s3, now, jwt):
         form_name = " ".join(x for x in (str(it.get("first_name") or "").strip(),
                                          str(it.get("last_name") or "").strip()) if x)
         name = _daq_real_name(name) or form_name
+        # The "Access request" email uses the form name; show it when Pipeline has another one.
+        alias = form_name if form_name and form_name.lower() != name.lower() else ""
         who = escape(name or "(no name)")
         if pid:
             who = (f'<a href="https://app.pipelinecrm.com/people/{escape(pid)}" target="_blank" '
                    f'rel="noopener" style="{LINK_STYLE_500}">{who}</a>')
-        person = (line(who, "") + line(escape(company)) + line(escape(email)))
+        person = (line(who, "") + line("Signed up as " + escape(alias) if alias else "")
+                  + line(escape(company)) + line(escape(email)))
         acc = DAQ_ACCREDITED.get(it.get("accredited"), "")
         status = (line("Intermediary: Partner Desk", "") if broker
                   else line(escape(level), "") + line(f"Accredited: {escape(acc)}" if acc else ""))
