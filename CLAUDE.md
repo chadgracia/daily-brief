@@ -27,6 +27,7 @@
 
 ## Letter layout + website links (Chad, Dec 29 2026)
 - News content with `"letter": true` renders `_render_letter_email`: intro text, signature, a "Relevant Deals" list (`company`, optional `headline`, `deal_id`), disclosure, unsubscribe link. No title, buttons or Daily Highlight.
+- A paragraph that is just `[[deals]]` puts the deals in a shaded box there (rows by item `group`, optional `box_title` / `box_note`) instead of the closing "Relevant Deals" list. No marker = unchanged.
 - An item with `email_co` + `"website": true` links with `&w=1`: opens the company's site from the fixed `CO_WEBSITES` list (never a URL from the link) and counts as a Buy Interest under the same rules as `&m=1`. Used for UFORCE, whose deal is Interested-only.
 
 ## Offer layout + skip list (Chad, Dec 29 2026)

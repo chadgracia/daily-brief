@@ -5987,6 +5987,44 @@ def _news_visibility_warning(blocks):
             + ". Remove it from the news mailer before sending.")
 
 
+LETTER_DEALS_MARKER = "[[deals]]"
+
+
+def _letter_item_link(person_id, it):
+    did = _normalize_id(it.get("deal_id"))
+    if did:
+        return _news_click_url(person_id, did)
+    return (_mailer_click_url_co(person_id, str(it.get("email_co") or "").strip())
+            + ("&w=1" if it.get("website") else "&m=1"))
+
+
+def _letter_deals_box(person_id, items, title="", note=""):
+    """The deals as one shaded box inside the letter, a row per "group" (in first-seen order).
+    Single full-width table: a side column would be squeezed on phones."""
+    groups = {}
+    for it in items:
+        groups.setdefault(str(it.get("group") or "").strip(), []).append(it)
+    cell = "font-family:Aptos,Calibri,'Segoe UI',Helvetica,Arial,sans-serif;font-size:11pt;color:#000000;"
+    rows = []
+    if str(title or "").strip():
+        rows.append('<p style="' + cell + 'font-weight:700;margin:0 0 8px 0;">' + escape(str(title).strip()) + "</p>")
+    for name, its in groups.items():
+        links = []
+        for it in its:
+            kind = str(it.get("headline") or "").strip()
+            links.append('<a href="' + _letter_item_link(person_id, it).replace("&", "&amp;")
+                         + '" style="color:#0563C1;">' + escape(str(it.get("company") or it.get("email_co") or ""))
+                         + "</a>" + (' <span style="color:#555555;">(' + escape(kind) + ")</span>" if kind else ""))
+        rows.append('<p style="' + cell + 'line-height:1.6;margin:0 0 8px 0;">'
+                    + ("<b>" + escape(name) + ":</b> " if name else "") + ", ".join(links) + "</p>")
+    if str(note or "").strip():
+        rows.append('<p style="' + cell + 'margin:0;">' + escape(str(note).strip()) + "</p>")
+    return ('<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
+            'style="border-collapse:collapse;margin:0 0 16px 0;"><tr><td bgcolor="#f3f5f7" '
+            'style="background:#f3f5f7;border-left:4px solid #1f3a52;padding:14px 18px;">'
+            + "".join(rows) + "</td></tr></table>")
+
+
 def _render_letter_email(first_name, person_id, content):
     """A plain personal letter ("letter": true in the news content): text, signature, then a
     short "Relevant Deals" list. Every link is tracked per reader; "website": true with an
@@ -6000,27 +6038,27 @@ def _render_letter_email(first_name, person_id, content):
         '<p style="font-size:11pt;margin:0 0 1em 0;">'
         + ("Hello " + escape(first_name) + "," if first_name else "Hello,") + "</p>",
     ]
+    items = content.get("items") or []
+    boxed = False
     for chunk in re.split(r"\n\s*\n", str(content.get("intro") or "").replace("\r\n", "\n")):
-        if chunk.strip():
+        if chunk.strip() == LETTER_DEALS_MARKER:
+            if items and not boxed:
+                out.append(_letter_deals_box(person_id, items, content.get("box_title"), content.get("box_note")))
+                boxed = True
+        elif chunk.strip():
             out.append(_news_para_html(chunk.strip()).replace("\n", "<br>"))
-    out.append('<p style="font-size:11pt;margin:28px 0 1em 0;">Best wishes,<br><br>Chad Gracia<br>'
+    out.append('<p style="font-size:11pt;margin:0 0 1em 0;">Best wishes,<br><br>Chad Gracia<br>'
                "Registered Representative, Rainmaker Securities<br>"
                "WhatsApp: +1-917-549-8969</p>"
                '<p style="font-size:11pt;margin:0 0 1em 0;">Indications for Accredited Investors: '
                '<a href="https://trades.graciagroup.com/" style="color:#0563C1;">'
                "https://trades.graciagroup.com/</a></p>")
-    items = content.get("items") or []
-    if items:
+    if items and not boxed:
         out.append('<p style="font-size:11pt;font-weight:700;margin:24px 0 6px 0;">Relevant Deals</p>'
                    '<ul style="font-size:11pt;margin:0 0 1em 0;padding-left:20px;">')
         for it in items:
-            did = _normalize_id(it.get("deal_id"))
             co = str(it.get("company") or it.get("email_co") or "")
-            if did:
-                link = _news_click_url(person_id, did)
-            else:
-                link = (_mailer_click_url_co(person_id, str(it.get("email_co") or "").strip())
-                        + ("&w=1" if it.get("website") else "&m=1"))
+            link = _letter_item_link(person_id, it)
             kind = str(it.get("headline") or "").strip()
             out.append('<li style="margin:0 0 4px 0;"><a href="' + link.replace("&", "&amp;")
                        + '" style="color:#0563C1;">' + escape(co) + "</a>"
